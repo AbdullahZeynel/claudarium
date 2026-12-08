@@ -1,0 +1,25 @@
+[package]
+name = "claudarium"
+version = "0.1.0"
+edition = "2024"
+description = "A living terminal environment around the real Claude Code (unofficial)"
+publish = false
+
+[dependencies]
+anyhow = "1"
+base64 = "0.23"
+crossterm = "0.29"
+ignore = "0.4"
+portable-pty = "0.9"
+ratatui = "0.30"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny-skia = "0.12"
+vt100 = "0.18"
+
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3
+[profile.release]
+lto = "thin"
