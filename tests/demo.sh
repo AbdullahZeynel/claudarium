@@ -2,7 +2,7 @@
 # DEMO DATA for visual tests: sends made-up hook payloads to a `serve-program` session, which the app labels DEMO DATA.
 B="$(cd "$(dirname "$0")/.." && pwd)/target/${PROFILE:-debug}/claudarium"
 h() { printf '%s' "$1" | "$B" hook; sleep "${2:-0.3}"; }
-tool() { h "{\"hook_event_name\":\"$1\",\"agent_id\":$2,\"tool_name\":\"$3\",\"tool_use_id\":\"$4\",\"tool_input\":{$5}${6:+,\"tool_response\":{\"agentId\":\"$6\"}}}" 0.1; }
+tool() { h "{\"hook_event_name\":\"$1\",\"agent_id\":$2,\"tool_name\":\"$3\",\"tool_use_id\":\"$4\",\"tool_input\":{$5}}" 0.1; }
 meta() { D="${TMPDIR:-/tmp}/claudarium-demo/s/subagents"; mkdir -p "$D"; echo "{\"model\":\"$2\",\"description\":\"$3\",\"toolUseId\":\"$4\",\"agentType\":\"general-purpose\"}" > "$D/agent-$1.meta.json"
   h "{\"hook_event_name\":\"SubagentStart\",\"agent_id\":\"$1\",\"agent_type\":\"general-purpose\",\"transcript_path\":\"${TMPDIR:-/tmp}/claudarium-demo/s.jsonl\"}" 0.6; }
 printf '\033[38;2;217;119;87m ▐▛███▜▌\n▝▜█████▛▘\n  ▘▘ ▝▝\033[0m\n\n DEMO DATA: no Claude process is running here.\n\n> '

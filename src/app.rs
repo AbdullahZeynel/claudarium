@@ -42,7 +42,7 @@ impl App {
     fn area(&self, k: Kind) -> Option<Rect> { self.areas.iter().find(|a| a.0 == k).map(|a| Rect::new(a.1.x + 1, a.1.y + 1, a.1.width - 2, a.1.height - 2)) }
 
     fn relayout(&mut self, size: Rect) {
-        let body = Rect::new(0, 2, size.width, size.height.saturating_sub(3));
+        let body = Rect::new(0, 3, size.width, size.height.saturating_sub(4));
         self.areas.clear(); self.handles.clear();
         match self.max { Some(k) => self.areas.push((k, body)), None => self.layout.place(body, &mut vec![], &mut self.areas, &mut self.handles) }
         if !self.areas.iter().any(|a| a.0 == self.focus) { if let Some(a) = self.areas.first() { self.focus = a.0 } }
@@ -234,7 +234,7 @@ impl App {
         let (mut pos, mut leaves) = (vec![], 0.0);
         place(0, 0, &mut leaves, st, &kids, &mut pos);
         let deep = pos.iter().map(|p| p.2).max().unwrap_or(0) as u16 + 1;
-        let (bw, bh) = (24u16.min(r.width / (leaves as u16).max(1)).saturating_sub(1), 4u16);
+        let (bw, bh) = (24u16.min(r.width / (leaves as u16).max(1)).saturating_sub(1), 5u16);
         let tree = bw >= 19 && deep * (bh + 2) <= r.height + 2;
         let top = (self.sel(Kind::Network) as u16 + 1).saturating_sub(r.height / 3);
         pos.sort_by_key(|p| p.0);
@@ -277,7 +277,7 @@ impl App {
             let c = st_color(a.st);
             let grow = ease((self.now - self.seen.get(&a.id).copied().unwrap_or(-9.0)) / 0.8);
             let breath = if self.calm { 0.5 } else { 0.5 + 0.5 * (self.now * 1.57 + *i as f32).sin() };
-            if matches!(a.st, St::Running | St::Waiting) { cv.glow(x + w / 2.0, y + h / 2.0, w * 0.62, c, (0.10 + 0.16 * breath) * grow) }
+            if matches!(a.st, St::Running | St::Waiting) { cv.halo(x, y, w, h, c, (0.35 + 0.65 * breath) * grow) }
             let on = self.sel(Kind::Network) == *i;
             cv.card(x + 1.0, y + 1.0, w - 2.0, h - 2.0, 9.0, (mix([38, 34, 30], c, if a.st == St::Running { 0.14 } else { 0.05 }), grow), (if on { CREAM } else { mix(LINE, c, 0.75) }, grow));
             let t = self.now + *i as f32 * 1.3;
@@ -286,14 +286,14 @@ impl App {
                 St::Waiting => Pose { arms: (0, -2 - 2 * ((t * 2.0) as i8 % 2)), ..Pose::default() },
                 St::Done => Pose { low: 2, arms: (1, 1), eyes: mascot::Eyes::Happy, ..Pose::default() },
                 St::Failed => Pose { low: 1, arms: (2, 2), eyes: mascot::Eyes::Shut, ..Pose::default() }, _ => Pose::default() };
-            let sc = if tree { (h - 10.0) / mascot::H as f32 } else { h / mascot::H as f32 }.min(3.0);
-            cv.sprite(&mascot::draw(mascot::who(a.model.as_deref()), &pose), x + 6.0, y + h - sc * mascot::H as f32 - if tree { 4.0 } else { 0.0 }, sc, grow * if a.st == St::Done { 0.75 } else { 1.0 });
+            let sc = if tree { (h - 22.0) / mascot::H as f32 } else { h / mascot::H as f32 }.min(3.0);
+            cv.sprite(&mascot::draw(mascot::who(a.model.as_deref()), &pose), x + 6.0, y + h - sc * mascot::H as f32 - if tree { 12.0 } else { 0.0 }, sc, grow * if a.st == St::Done { 0.75 } else { 1.0 });
             if grow > 0.6 {
                 let tx = b.x + ((6.0 + sc * mascot::W as f32) / cw).ceil() as u16;
                 let tw = b.right().saturating_sub(tx + 1) as usize;
                 let doing = if a.doing.is_empty() { a.st.label().to_owned() } else { a.doing.clone() };
                 let rows = if tree { vec![(cut(&a.title, tw), CREAM), (cut(&model_name(a.model.as_deref()), tw), SAND), (cut(&format!("{} {}", a.st.glyph(), doing), tw), c)] } else { vec![(cut(&a.title, tw), CREAM), (cut(&format!("{} {} · {}", a.st.glyph(), model_name(a.model.as_deref()), doing), tw), c)] };
-                for (k, (t, c)) in rows.into_iter().enumerate() { buf.set_string(tx, b.y + k as u16 + (tree && bh > 3) as u16 * 0, t, Style::new().fg(cell(c))); }
+                for (k, (t, c)) in rows.into_iter().enumerate() { buf.set_string(tx, b.y + k as u16 + tree as u16, t, Style::new().fg(cell(c))); }
             }
             self.nodes.push((*b, *i));
         }
@@ -387,7 +387,7 @@ impl App {
                         transmit(gfx, &cv.pm, id, self.n, "T,C=1,z=-1,p=1"); used.push(id);
                     }
                 },
-                _ => Paragraph::new(self.lines(k, inner)).wrap(Wrap { trim: false }).render(inner, buf),
+                _ => { let t = Rect::new(inner.x + 1, inner.y, inner.width.saturating_sub(2), inner.height); Paragraph::new(self.lines(k, t)).wrap(Wrap { trim: false }).render(t, buf) }
             }
         }
         for id in self.images.drain(..) { if !used.contains(&id) { let _ = write!(gfx, "\x1b_Ga=d,d=I,q=2,i={id}\x1b\\"); } }
@@ -438,8 +438,10 @@ impl App {
     }
     fn ledges(&self) -> Vec<Ledge> {
         let cl = self.areas.iter().find(|a| a.0 == Kind::Claude).map(|a| a.1);
-        self.areas.iter().filter(|(_, r)| cl.is_none_or(|c| r.y != c.bottom() || r.right() <= c.x || r.x >= c.right()))
-            .map(|(k, r)| Ledge { x0: (r.x + if r.y == 2 { 0 } else { k.title().len() as u16 + 4 }) as f32 * self.cw, x1: r.right() as f32 * self.cw, y: (r.y as f32 + 0.45) * self.ch }).collect()
+let right = self.areas.iter().map(|a| a.1.right()).max().unwrap_or(0) as f32 * self.cw;
+        let floor = |y: u16| (y as f32 + 0.45) * self.ch;
+        [Ledge { x0: 0.0, x1: right, y: floor(3) }].into_iter().chain(self.areas.iter().filter(|(_, r)| r.y > 3 && cl.is_none_or(|c| r.y != c.bottom() || r.right() <= c.x || r.x >= c.right()))
+            .map(|(k, r)| Ledge { x0: (r.x + k.title().len() as u16 + 4) as f32 * self.cw, x1: r.right() as f32 * self.cw, y: floor(r.y) })).collect()
     }
 }
 
@@ -457,11 +459,12 @@ pub fn run(cwd: PathBuf, sock: &Path, panel: Option<Kind>, start: Option<Node>) 
     let kitty = std::env::var_os("KITTY_WINDOW_ID").is_some() && std::env::var_os("SSH_CONNECTION").is_none();
     let saved = config().ok().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok());
     let layout = panel.map(Node::Panel).or(start).or(saved).or_else(|| layout::preset("development")).unwrap_or(Node::Panel(Kind::Claude));
-    let pets = vec![Pet::new(Who::Sonnet, 300.0, 77), Pet::new(Who::Ferris, 900.0, 4242)];
+    let pets = vec![Pet::new(Who::Sonnet, 300.0, 77), Pet::new(Who::Ferris, 1150.0, 4242)];
     let mut app = App { sock: conn, demo: false, vt: vt100::Parser::new(server::nz(30), server::nz(100), 0), live: false, exited: None, state: State::default(), repo: Repo::default(), known: HashSet::new(), born: HashMap::new(),
         diff: Default::default(), layout, max: None, focus: panel.unwrap_or(Kind::Claude), mode: Mode::Normal, sel: HashMap::new(), areas: vec![], handles: vec![], drag: None, nodes: vec![], pulses: vec![], seen: HashMap::new(),
         touched: HashMap::new(), placed: vec![None; pets.len()], pets, show_pets: true, calm: std::env::var_os("CLAUDARIUM_REDUCED_MOTION").is_some(), kitty, cw: 10.0, ch: 20.0, now: 0.0, sprites: HashMap::new(), images: vec![], n: 0,
         note: Default::default(), detached: panel.is_some(), quit: false, cwd: cwd.clone() };
+    sweep();
     let repo = git::watch(cwd);
 
     let restore = || { let _ = write!(stdout(), "\x1b_Ga=d,d=A,q=2\x1b\\\x1b]110\x1b\\\x1b]111\x1b\\"); let _ = execute!(stdout(), PopKeyboardEnhancementFlags, DisableMouseCapture, DisableBracketedPaste, DisableFocusChange, terminal::LeaveAlternateScreen, cursor::Show); let _ = terminal::disable_raw_mode(); };
@@ -473,6 +476,7 @@ pub fn run(cwd: PathBuf, sock: &Path, panel: Option<Kind>, start: Option<Node>) 
     let mut t = Terminal::new(CrosstermBackend::new(stdout()))?;
     let r = main_loop(&mut app, &mut t, &rx, &repo);
     restore();
+    sweep();
     r
 }
 
@@ -498,7 +502,7 @@ fn main_loop(app: &mut App, t: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
         let now = app.now; app.pulses.retain(|p| now - p.at < 5.5);
         let dt = last.elapsed().as_secs_f32().min(0.2); last = Instant::now();
         let (l, quiet) = (app.ledges(), app.state.active() == 0);
-        if !app.calm { for p in &mut app.pets { p.tick(dt, &l, quiet) } } else if let Some(l) = l.first() { for p in &mut app.pets { p.y = l.y; p.act = Act::Sit } }
+        if !app.calm { for p in &mut app.pets { p.tick(dt, &l, quiet) } mascot::meet(&mut app.pets) } else if let Some(l) = l.first() { for p in &mut app.pets { p.y = l.y; p.plat = 0; p.act = Act::Sit } }
 
         let mut gfx = vec![];
         write!(stdout(), "\x1b[?2026h")?;

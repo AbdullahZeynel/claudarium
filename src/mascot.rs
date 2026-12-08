@@ -86,7 +86,7 @@ pub struct Ledge { pub x0: f32, pub x1: f32, pub y: f32 }
 
 pub struct Pet { pub who: Who, pub x: f32, pub y: f32, pub plat: usize, pub act: Act, pub t: f32, until: f32, step: f32, right: bool, seed: u32 }
 
-pub const SCALE: f32 = 2.0;
+pub const SCALE: f32 = 3.0;
 
 impl Pet {
     pub fn new(who: Who, x: f32, seed: u32) -> Pet { Pet { who, x, y: -1.0, plat: 0, act: Act::Idle, t: 0.0, until: 2.0, step: 0.0, right: true, seed } }
@@ -101,6 +101,7 @@ impl Pet {
         self.t += dt;
         match self.act {
             Act::Walk(to) => {
+                let to = to.clamp(lo, hi);
                 let d = (to - self.x).clamp(-18.0 * dt, 18.0 * dt);
                 self.right = to > self.x; self.x += d;
                 self.step = (self.step + d.abs() / (4.0 * SCALE)).fract();
@@ -150,6 +151,19 @@ impl Pet {
     }
 }
 
+/// Two residents that bump into each other stop, greet, then walk apart.
+pub fn meet(pets: &mut [Pet]) {
+    for i in 1..pets.len() {
+        let (a, b) = pets.split_at_mut(i);
+        let (a, b) = (&mut a[i - 1], &mut b[0]);
+        if a.plat != b.plat || (a.x - b.x).abs() > W as f32 * SCALE * 0.95 { continue }
+        let side = if a.x <= b.x { 1.0 } else { -1.0 };
+        let toward = |p: &Pet, s: f32| matches!(p.act, Act::Walk(to) if (to - p.x) * s > 0.0);
+        if toward(a, side) || toward(b, -side) { a.set(Act::Wave, 2.2); b.set(Act::Wave, 2.2) }
+        else if !a.moving() && !b.moving() { let (x, y) = (a.x - side * 160.0, b.x + side * 160.0); a.set(Act::Walk(x), 9.0); b.set(Act::Walk(y), 9.0) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,6 +181,6 @@ mod tests {
     fn pets_stay_on_their_ledges() {
         let l = [Ledge { x0: 0.0, x1: 400.0, y: 40.0 }, Ledge { x0: 0.0, x1: 300.0, y: 300.0 }];
         let mut p = Pet::new(Who::Sonnet, 100.0, 7);
-        for _ in 0..60_000 { p.tick(0.033, &l, true); if !matches!(p.act, Act::Jump { .. }) { assert!(p.x >= 20.0 && p.x <= l[p.plat].x1 - 20.0) } }
+        for _ in 0..60_000 { p.tick(0.033, &l, true); if !matches!(p.act, Act::Jump { .. }) { assert!(p.x >= 35.0 && p.x <= l[p.plat].x1 - 35.0) } }
     }
 }

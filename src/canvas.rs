@@ -62,6 +62,10 @@ impl Canvas {
         self.pm.fill_path(&p, &Self::paint(fill.0, fill.1), FillRule::Winding, self.t, None);
         self.pm.stroke_path(&p, &Self::paint(edge.0, edge.1), &Stroke { width: 1.6, ..Stroke::default() }, self.t, None);
     }
+    /// Soft light around a card: many thin outlines, so there is no visible banding or hard circle.
+    pub fn halo(&mut self, x: f32, y: f32, w: f32, h: f32, c: Rgb, a: f32) {
+        for i in 1..15 { let d = i as f32 * 1.5; let f = 1.0 - i as f32 / 15.0; self.card(x - d, y - d, w + 2.0 * d, h + 2.0 * d, 9.0 + d, (c, 0.0), (c, 0.20 * a * f * f)) }
+    }
     pub fn sprite(&mut self, g: &crate::mascot::Grid, x: f32, y: f32, s: f32, a: f32) {
         for (i, c) in g.px.iter().enumerate() { if let Some(c) = c {
             if let Some(r) = tiny_skia::Rect::from_xywh(x + (i % g.w) as f32 * s, y + (i / g.w) as f32 * s, s, s) {
@@ -95,4 +99,13 @@ pub fn transmit(out: &mut Vec<u8>, pm: &Pixmap, id: u32, n: u64, action: &str) {
     let path = format!("/dev/shm/tty-graphics-protocol-claudarium-{}-{n}", std::process::id());
     let ok = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).and_then(|mut f| f.write_all(&raw));
     if ok.is_ok() { let _ = write!(out, "\x1b_Ga={action},q=2,f=32,t=t,s={},v={},i={id};{}\x1b\\", pm.width(), pm.height(), B64.encode(&path)); }
+}
+
+/// Remove frames left by windows that were killed before kitty read them.
+pub fn sweep() {
+    for e in fs::read_dir("/dev/shm").into_iter().flatten().flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        let Some(pid) = n.strip_prefix("tty-graphics-protocol-claudarium-").and_then(|r| r.split('-').next()).and_then(|p| p.parse::<u32>().ok()) else { continue };
+        if pid == std::process::id() || !std::path::Path::new(&format!("/proc/{pid}")).exists() { let _ = fs::remove_file(e.path()); }
+    }
 }
