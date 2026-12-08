@@ -1,0 +1,32 @@
+# Product & UX
+
+## Product identity
+A terminal-first living development environment built around genuine Claude Code. The app is not merely a monitor: interactive Claude conversation, navigation, project inspection and management coexist. Default theme inspired by Claude's warm terracotta, cream, charcoal/brown tones. Design should feel cohesive, polished, uncluttered and fun to watch even when user is not interacting. The user grants freedom to improve the design beyond every reference.
+
+## Workspace composition
+Default composition: upper left Agent Network, lower left Git Graph, central primary Claude terminal, right Workspace/Task/Inspector stack, bottom status bar. This is a starting preset, not fixed geometry. All major panels should be independent widgets. Support focus, resize, collapse, hide, maximize, tabs, horizontal/vertical splits, keyboard and mouse, persistent layouts, and detach into separate terminal windows where feasible. Detached views on the second monitor share the same session and event state rather than launching duplicate Claude processes. Allow multiple project/session tabs. Provide discoverable command palette and help. Design for narrow terminals and large displays. Avoid overlapping unreadable text.
+
+Presets: Development; Agent Orchestration (network + inspector); Git Review (graph + diff); Focus (Claude only); Ambient (beautiful mostly read-only live visualizations); Overnight Review (timeline, commits, tests, unresolved items). Users can customize and save presets, ideally via config and interactive controls. A widget registry or plugin-friendly architecture is preferred.
+
+## Agent Network
+- Actual session root (orchestrator/main) and observable subagents; model identity independent of role. Show model, title, task, status, time; support nested descendants only where the actual CLI permits them or trace evidence establishes them.
+- Beautiful graphical nodes, distinctive Claude-derived characters, branching connection lines, gradual transitions, pan/zoom, selectable nodes, hover or keyboard equivalents, collapse/expand, auto-layout, alternative compact tree view, focus on active nodes, persist completed nodes. Handle dozens of nodes without unreadable labels.
+- Inspect selected agent task, observable tool activity, file changes attributed only with evidence, logs/output, result, error, timing and known dependencies. Agent start/stop/status changes cause animation. Only show message direction/delegation/results when evidenced; decorative pulse may be ambient but not pretend to be message transfer.
+- Distinguish idle, running, waiting/permission, completed, failed, cancelled, unknown. Never show fabricated subagents, model IDs, token counts or hidden model reasoning.
+
+## Living Git Graph
+- Accurate DAG of real commits, branch/ref labels, HEAD, merges, multiple lanes and worktrees. Reference is the supplied VS Code-like history view; adapt style to Claude palette. Branch lanes distinguishable without overwhelming colors.
+- Animate real new commit insertions, merge transitions, subtle pulse/particles for active work. Distinguish uncommitted changes from commits; don't infer that a commit belongs to an agent without evidence.
+- Select commit -> inspect metadata, files and diff. Show staged/unstaged/untracked state, worktrees, history search and refresh. Safe read-only default. Explicit confirmation for destructive Git operations, no automatic remote push.
+
+## Project Brain
+Obsidian-like, navigable project graph answering what the team is working on. Use force-directed or other suitable stable layout, grouped clusters, pan, zoom, selection, search, filtering and semantic zoom. Node types: directories/files, modules, docs/CLAUDE.md, tasks, tests, agents, skills, MCP, and optionally Git artifacts. Edges derived from filesystem structure, imports/dependency parsers, Markdown references, test mapping, observed file/tool events and supported configuration relationships. Mark edge type, provenance and uncertainty; do not invent semantic relationships. Toggle layers, active working set and selected agent filtering. Files read/modified light up briefly, with animation driven by actual events. Exclude secrets, large/vendor folders and ignored paths as appropriate; bounded indexing, incremental updates. Do not send source to an external model to build this graph by default.
+
+## Workspace & attachments
+Show actual current directory, repo/branch/worktree, file tree, change badges, recent projects and path picker. Open files in configurable editor, copy paths, start session in chosen project without mutating original context silently. Attachment tray: picker, manual path, @file, drag/drop where terminal supports it, paste image through Wayland clipboard or supported native Claude handling, PDF/docs/code/image support consistent with native CLI. Show pending attachment type/name and state, allow remove, preview where practical; send only with user's action. For unsupported terminal protocols provide accessible alternatives. Do not claim attachment is sent unless supported transport confirms it. Never upload files to unrequested external services.
+
+## Extension center
+Skills, MCP, agents, plugins, hooks, CLAUDE.md/project memory and relevant settings. List real discovered resources, status, source and user/project/local scope. Create/import/edit/enable/disable/remove using officially supported mechanisms where possible; preserve unknown fields, validate inputs, backup before writes, never reveal secrets. Show MCP connectivity/tool catalog only when available; adding a server or plugin requires explicit user choice because it may execute code. Existing configuration must not be silently overwritten. Distinguish available resources from loaded/active ones. Manage permission prompts through native rules, never auto-approve arbitrary tools.
+
+## Operational widgets
+Task board, activity timeline, terminal/process monitor, context/model/session metrics (only available fields), test/build monitor, file changes, diff viewer, notification/permission center, session replay, session manager, prompt library and optionally user-controlled prompt queue. Add inspector cross-linking agents, events, commits and files using actual identifiers. Overnight review summarizes work since start. Expose animation/theme settings, performance and reduced motion. Prioritize reliable deep integrations over a dozen superficial widgets.
