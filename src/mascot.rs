@@ -1,0 +1,172 @@
+//! The residents. Original pixel art in the lineage of Claude Code's block-character mascot, and a Ferris-style crab.
+//! Unofficial; not model logos. Movement is frame-based: planted feet stay planted while the body passes over them.
+use crate::canvas::{Rgb, mix, CREAM, SAGE, SKY, GOLD};
+
+pub struct Grid { pub w: usize, pub h: usize, pub px: Vec<Option<Rgb>> }
+impl Grid {
+    fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: Rgb) {
+        for j in y..y + h { for i in x..x + w { if i >= 0 && j >= 0 && (i as usize) < self.w && (j as usize) < self.h { self.px[j as usize * self.w + i as usize] = Some(c) } } }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Who { Opus, Sonnet, Haiku, Fable, Plain, Ferris }
+
+/// Species follows the verified model id; an unknown model gets the plain grey one.
+pub fn who(model: Option<&str>) -> Who {
+    let m = model.unwrap_or("");
+    [("opus", Who::Opus), ("sonnet", Who::Sonnet), ("haiku", Who::Haiku), ("fable", Who::Fable)].iter().find(|x| m.contains(x.0)).map_or(Who::Plain, |x| x.1)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum Eyes { #[default] Open, Shut, Happy }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub struct Pose { pub legs: [(i8, i8); 4], pub arms: (i8, i8), pub eyes: Eyes, pub look: i8, /// Body lowered by this many pixels.
+    pub low: i8, pub zzz: u8 }
+
+pub const W: usize = 24;
+pub const H: usize = 18;
+
+pub fn draw(who: Who, p: &Pose) -> Grid {
+    let mut g = Grid { w: W, h: H, px: vec![None; W * H] };
+    let ink = [38, 28, 24];
+    if who == Who::Ferris {
+        let (c, dark) = ([222, 84, 44], [168, 54, 28]);
+        let y = 8 + p.low as i32;
+        for i in 0..5 { g.rect(6 + i * 3, y - 1 - (i % 2), 1, 2, c) }          // shell spikes
+        g.rect(6, y, 13, 1, c); g.rect(4, y + 1, 17, 4, c); g.rect(6, y + 5, 13, 1, dark);
+        for (x, dy, s) in [(1, p.arms.0 as i32, 1), (20, p.arms.1 as i32, -1)] { // claws
+            let cy = y - 1 + dy;
+            g.rect(x, cy, 3, 3, c); g.rect(x + 1, cy, 1, 1, dark); g.rect(if s > 0 { x + 2 } else { x }, cy + 3, 1, 2, dark);
+        }
+        for (i, x) in [5, 8, 15, 18].iter().enumerate() { let (dx, up) = p.legs[i]; let t = y + 6; g.rect(x + dx as i32, t, 1, (17 - t - up as i32).max(1), dark) }
+        for x in [9, 14] { let x = x + p.look as i32; match p.eyes { Eyes::Open => { g.rect(x, y + 1, 2, 3, ink); g.rect(x + 1, y + 1, 1, 1, CREAM) } _ => g.rect(x, y + 2, 2, 1, ink) } }
+        if p.eyes == Eyes::Happy { g.rect(11, y + 4, 3, 1, ink) }
+    } else {
+        let (w, h, c): (i32, i32, Rgb) = match who { Who::Opus => (14, 9, [201, 100, 66]), Who::Fable => (14, 9, [190, 112, 104]), Who::Sonnet => (12, 8, [217, 119, 87]),
+            Who::Haiku => (8, 6, [232, 152, 116]), _ => (12, 8, [146, 134, 120]) };
+        let (x, leg) = (12 - w / 2, if w > 10 { 2 } else { 1 });
+        let y = 17 - leg - h + p.low as i32;
+        g.rect(x, y, w, h, c);
+        g.rect(x, y + h - 1, w, 1, mix(c, ink, 0.18));
+        for (ax, dy) in [(x - 2, p.arms.0), (x + w, p.arms.1)] { g.rect(ax, y + h / 2 - 1 + dy as i32, 2, 2, c) }
+        let spots = if w > 10 { [1, 3, w - 4, w - 2] } else { [1, 2, w - 3, w - 2] };
+        for (i, s) in spots.iter().enumerate() { let (dx, up) = p.legs[i]; let t = y + h; g.rect(x + s + dx as i32, t, 1, (17 - t - up as i32).max(0), mix(c, ink, 0.12)) }
+        for ex in [x + 2, x + w - 3] {
+            let ex = ex + p.look as i32;
+            match p.eyes { Eyes::Open => g.rect(ex, y + 2, 1, 2, ink), Eyes::Shut => g.rect(ex, y + 3, 1, 1, ink), Eyes::Happy => { g.rect(ex, y + 2, 1, 1, ink); g.rect(ex - 1, y + 3, 1, 1, ink); g.rect(ex + 1, y + 3, 1, 1, ink) } }
+        }
+        match who { // one small thing each owns
+            Who::Opus => { g.rect(x, y + h - 3, w, 1, SKY); g.rect(x + w - 3, y + h - 2, 2, 2, SKY) }                       // scarf
+            Who::Sonnet => { g.rect(x + w - 2, y - 3, 1, 3, CREAM); g.rect(x + w - 1, y - 4, 1, 2, CREAM) }              // quill behind the ear
+            Who::Haiku => { g.rect(12, y - 2, 1, 2, SAGE); g.rect(13, y - 3, 2, 1, SAGE) }                             // sprout
+            Who::Fable => { g.rect(x + 3, y - 1, w - 6, 1, GOLD); g.rect(x + 5, y - 2, w - 10, 1, GOLD) }              // storyteller's cap
+            _ => {}
+        }
+    }
+    if p.zzz > 0 { let k = p.zzz as i32; g.rect(19, 4 - k, 3, 1, CREAM); g.rect(20, 5 - k, 1, 1, CREAM); g.rect(19, 6 - k, 3, 1, CREAM) }
+    g
+}
+
+/// Walk cycle: two leg pairs, half a cycle apart. `p` in 0..1. A cycle covers 4 sprite pixels.
+pub fn walk(p: f32, right: bool) -> Pose {
+    let leg = |ph: f32| { let ph = ph.fract(); let dx = if ph < 0.5 { 1.0 - 4.0 * ph } else { 4.0 * ph - 3.0 }; ((if right { dx } else { -dx }).round() as i8, (ph >= 0.55 && ph < 0.95) as i8) };
+    let (a, b) = (leg(p), leg(p + 0.5));
+    let swing = if p < 0.5 { 1 } else { 0 };
+    Pose { legs: [a, b, a, b], arms: (swing, 1 - swing), look: if right { 1 } else { -1 }, ..Pose::default() }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Act { Idle, Walk(f32), Sit, Sleep, Wave, Cheer, Sad, Jump { from: (f32, f32), to: (f32, f32), plat: usize } }
+
+/// A ledge to walk on: the top edge of a panel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ledge { pub x0: f32, pub x1: f32, pub y: f32 }
+
+pub struct Pet { pub who: Who, pub x: f32, pub y: f32, pub plat: usize, pub act: Act, pub t: f32, until: f32, step: f32, right: bool, seed: u32 }
+
+pub const SCALE: f32 = 2.0;
+
+impl Pet {
+    pub fn new(who: Who, x: f32, seed: u32) -> Pet { Pet { who, x, y: -1.0, plat: 0, act: Act::Idle, t: 0.0, until: 2.0, step: 0.0, right: true, seed } }
+    fn rnd(&mut self) -> f32 { self.seed ^= self.seed << 13; self.seed ^= self.seed >> 17; self.seed ^= self.seed << 5; (self.seed % 10_000) as f32 / 10_000.0 }
+    pub fn set(&mut self, act: Act, secs: f32) { if !matches!(self.act, Act::Jump { .. }) { self.act = act; self.t = 0.0; self.until = secs } }
+    pub fn tick(&mut self, dt: f32, ledges: &[Ledge], quiet: bool) {
+        if ledges.is_empty() { return }
+        if self.plat >= ledges.len() { self.plat = 0; self.y = -1.0 }
+        let l = ledges[self.plat];
+        let half = W as f32 * SCALE / 2.0;
+        let (lo, hi) = (l.x0 + half, (l.x1 - half).max(l.x0 + half));
+        self.t += dt;
+        match self.act {
+            Act::Walk(to) => {
+                let d = (to - self.x).clamp(-18.0 * dt, 18.0 * dt);
+                self.right = to > self.x; self.x += d;
+                self.step = (self.step + d.abs() / (4.0 * SCALE)).fract();
+                if (to - self.x).abs() < 0.5 { self.set(Act::Idle, 2.0) }
+            }
+            Act::Jump { from, to, plat } => {
+                let p = ((self.t - 0.25) / 0.6).clamp(0.0, 1.0); // crouch first, then fly
+                self.x = from.0 + (to.0 - from.0) * p;
+                self.y = from.1 + (to.1 - from.1) * p - 46.0 * 4.0 * p * (1.0 - p);
+                self.right = to.0 > from.0;
+                if self.t > 1.0 { self.plat = plat; self.y = to.1; self.act = Act::Idle; self.t = 0.0; self.until = 1.5 }
+                return;
+            }
+            _ if self.t > self.until => {
+                let r = self.rnd();
+                let near = ledges.iter().enumerate().filter(|(i, n)| *i != self.plat && (n.y - l.y).abs() < 420.0 && n.x1 - n.x0 > 2.0 * half)
+                    .map(|(i, n)| (i, self.x.clamp(n.x0 + half, n.x1 - half), n.y)).find(|n| (n.1 - self.x).abs() < 90.0);
+                match r {
+                    r if r < 0.45 => { let to = lo + self.rnd() * (hi - lo); self.set(Act::Walk((self.x + (to - self.x).clamp(-260.0, 260.0)).clamp(lo, hi)), 99.0) }
+                    r if r < 0.55 && near.is_some() => { let n = near.unwrap_or_default(); self.set(Act::Jump { from: (self.x, self.y), to: (n.1, n.2), plat: n.0 }, 9.0) }
+                    r if r < 0.75 => { let s = 8.0 + 10.0 * r; self.set(Act::Sit, s) }
+                    r if r < 0.85 && quiet => self.set(Act::Sleep, 40.0),
+                    _ => self.set(Act::Idle, 3.0 + 4.0 * r),
+                }
+            }
+            _ => {}
+        }
+        self.x = self.x.clamp(lo, hi);
+        self.y = l.y;
+    }
+    pub fn moving(&self) -> bool { matches!(self.act, Act::Walk(_) | Act::Jump { .. } | Act::Cheer | Act::Wave) }
+    pub fn pose(&self) -> Pose {
+        let t = self.t;
+        let blink = if t % 3.7 > 3.55 { Eyes::Shut } else { Eyes::Open };
+        let d = Pose { eyes: blink, ..Pose::default() };
+        let hop = |p: f32| (p.fract() < 0.5) as i8;
+        match self.act {
+            Act::Walk(_) => walk(self.step, self.right),
+            Act::Idle => Pose { look: match (t / 1.6) as u32 % 4 { 1 => 1, 3 => -1, _ => 0 }, ..d },
+            Act::Sit => Pose { low: 2, arms: (1, 1), ..d },
+            Act::Sleep => Pose { low: 2, arms: (1, 1), eyes: Eyes::Shut, zzz: 1 + (t / 1.2) as u8 % 3, ..d },
+            Act::Wave => Pose { arms: (0, -2 - 2 * hop(t * 2.0)), eyes: Eyes::Happy, ..d },
+            Act::Cheer => Pose { arms: (-3, -3), eyes: Eyes::Happy, low: -2 * hop(t * 1.8), ..d },
+            Act::Sad => Pose { low: 1, arms: (2, 2), eyes: Eyes::Shut, ..d },
+            Act::Jump { .. } => if t < 0.25 || t > 0.87 { Pose { low: 1, arms: (1, 1), ..d } } else { Pose { arms: (-2, -2), legs: [(-1, 0), (0, 0), (0, 0), (1, 0)], ..d } },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn planted_feet_do_not_slide() {
+        // While a foot is down, body travel (4 px per cycle) plus foot offset stays within rounding.
+        for i in 0..10 { let p = i as f32 / 20.0; let world = 4.0 * p + walk(p, true).legs[0].0 as f32; assert!((world - 1.0).abs() <= 0.51, "{p}: {world}") }
+    }
+    #[test]
+    fn species_follow_the_model() {
+        assert_eq!(who(Some("claude-haiku-5-5")), Who::Haiku);
+        assert_eq!(who(None), Who::Plain);
+    }
+    #[test]
+    fn pets_stay_on_their_ledges() {
+        let l = [Ledge { x0: 0.0, x1: 400.0, y: 40.0 }, Ledge { x0: 0.0, x1: 300.0, y: 300.0 }];
+        let mut p = Pet::new(Who::Sonnet, 100.0, 7);
+        for _ in 0..60_000 { p.tick(0.033, &l, true); if !matches!(p.act, Act::Jump { .. }) { assert!(p.x >= 20.0 && p.x <= l[p.plat].x1 - 20.0) } }
+    }
+}

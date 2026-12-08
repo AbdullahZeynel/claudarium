@@ -1,0 +1,98 @@
+//! Pixel drawing. Coordinates are terminal pixels; the same calls feed kitty graphics or half-block cells.
+use base64::{Engine, prelude::BASE64_STANDARD as B64};
+use ratatui::{buffer::Buffer, layout::Rect, style::Color as Cell};
+use std::{fs, io::Write, os::unix::fs::OpenOptionsExt};
+use tiny_skia::*;
+
+pub type Rgb = [u8; 3];
+pub const CLAY: Rgb = [217, 119, 87];
+pub const CREAM: Rgb = [240, 233, 219];
+pub const SAND: Rgb = [176, 160, 138];
+pub const SAGE: Rgb = [143, 170, 125];
+pub const GOLD: Rgb = [226, 178, 92];
+pub const ROSE: Rgb = [205, 92, 84];
+pub const SKY: Rgb = [126, 160, 183];
+pub const PLUM: Rgb = [172, 130, 160];
+pub const DIM: Rgb = [108, 98, 86];
+pub const LINE: Rgb = [66, 59, 51];
+pub const BG: Rgb = [27, 25, 22];
+pub const LANES: [Rgb; 6] = [CLAY, SKY, SAGE, GOLD, PLUM, SAND];
+pub fn cell(c: Rgb) -> Cell { Cell::Rgb(c[0], c[1], c[2]) }
+pub fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb { std::array::from_fn(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t) as u8) }
+
+pub struct Canvas { pub pm: Pixmap, t: Transform, pub w: f32, pub h: f32 }
+
+impl Canvas {
+    pub fn new(area: Rect, cw: f32, ch: f32, kitty: bool) -> Option<Canvas> {
+        let (w, h) = (area.width as f32 * cw, area.height as f32 * ch);
+        let (pw, ph) = if kitty { (w as u32, h as u32) } else { (area.width as u32, area.height as u32 * 2) };
+        Some(Canvas { pm: Pixmap::new(pw, ph)?, t: Transform::from_scale(pw as f32 / w, ph as f32 / h), w, h })
+    }
+    fn paint(c: Rgb, a: f32) -> Paint<'static> {
+        let mut p = Paint::default();
+        p.set_color_rgba8(c[0], c[1], c[2], (a.clamp(0.0, 1.0) * 255.0) as u8);
+        p
+    }
+    pub fn curve(&mut self, p: [(f32, f32); 4], width: f32, c: Rgb, a: f32) {
+        let mut b = PathBuilder::new();
+        b.move_to(p[0].0, p[0].1);
+        b.cubic_to(p[1].0, p[1].1, p[2].0, p[2].1, p[3].0, p[3].1);
+        if let Some(path) = b.finish() { self.pm.stroke_path(&path, &Self::paint(c, a), &Stroke { width, line_cap: LineCap::Round, ..Stroke::default() }, self.t, None) }
+    }
+    pub fn line(&mut self, a: (f32, f32), b: (f32, f32), width: f32, c: Rgb, al: f32) { self.curve([a, a, b, b], width, c, al) }
+    pub fn dot(&mut self, x: f32, y: f32, r: f32, c: Rgb, a: f32) {
+        if let Some(p) = PathBuilder::from_circle(x, y, r) { self.pm.fill_path(&p, &Self::paint(c, a), FillRule::Winding, self.t, None) }
+    }
+    pub fn ring(&mut self, x: f32, y: f32, r: f32, width: f32, c: Rgb, a: f32) {
+        if let Some(p) = PathBuilder::from_circle(x, y, r) { self.pm.stroke_path(&p, &Self::paint(c, a), &Stroke { width, ..Stroke::default() }, self.t, None) }
+    }
+    pub fn glow(&mut self, x: f32, y: f32, r: f32, c: Rgb, a: f32) {
+        let col = |a: f32| Color::from_rgba8(c[0], c[1], c[2], (a.clamp(0.0, 1.0) * 255.0) as u8);
+        let stops = vec![GradientStop::new(0.0, col(a)), GradientStop::new(0.45, col(a * 0.35)), GradientStop::new(1.0, col(0.0))];
+        let pt = Point::from_xy(x, y);
+        if let (Some(shader), Some(p)) = (RadialGradient::new(pt, 0.0, pt, r, stops, SpreadMode::Pad, Transform::identity()), PathBuilder::from_circle(x, y, r)) {
+            self.pm.fill_path(&p, &Paint { shader, ..Paint::default() }, FillRule::Winding, self.t, None);
+        }
+    }
+    pub fn card(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, fill: (Rgb, f32), edge: (Rgb, f32)) {
+        let mut b = PathBuilder::new();
+        b.move_to(x + r, y); b.line_to(x + w - r, y); b.quad_to(x + w, y, x + w, y + r); b.line_to(x + w, y + h - r); b.quad_to(x + w, y + h, x + w - r, y + h);
+        b.line_to(x + r, y + h); b.quad_to(x, y + h, x, y + h - r); b.line_to(x, y + r); b.quad_to(x, y, x + r, y); b.close();
+        let Some(p) = b.finish() else { return };
+        self.pm.fill_path(&p, &Self::paint(fill.0, fill.1), FillRule::Winding, self.t, None);
+        self.pm.stroke_path(&p, &Self::paint(edge.0, edge.1), &Stroke { width: 1.6, ..Stroke::default() }, self.t, None);
+    }
+    pub fn sprite(&mut self, g: &crate::mascot::Grid, x: f32, y: f32, s: f32, a: f32) {
+        for (i, c) in g.px.iter().enumerate() { if let Some(c) = c {
+            if let Some(r) = tiny_skia::Rect::from_xywh(x + (i % g.w) as f32 * s, y + (i / g.w) as f32 * s, s, s) {
+                let mut p = Self::paint(*c, a); p.anti_alias = false;
+                self.pm.fill_rect(r, &p, self.t, None);
+            }
+        } }
+    }
+    /// Without kitty graphics: paint into blank cells only, so text always wins.
+    pub fn to_cells(&self, area: Rect, buf: &mut Buffer) {
+        for y in 0..area.height { for x in 0..area.width {
+            let c = &mut buf[(area.x + x, area.y + y)];
+            if c.symbol() != " " { continue }
+            let px = |dy: u32| self.pm.pixel(x as u32, y as u32 * 2 + dy).map_or(BG, |p| std::array::from_fn(|i| ([p.red(), p.green(), p.blue()][i] as f32 + BG[i] as f32 * (1.0 - p.alpha() as f32 / 255.0)) as u8));
+            let (t, b) = (px(0), px(1));
+            if t != BG || b != BG { c.set_symbol("▀").set_fg(cell(t)).set_bg(cell(b)); }
+        } }
+    }
+}
+
+/// Bézier point.
+pub fn at(p: [(f32, f32); 4], t: f32) -> (f32, f32) {
+    let u = 1.0 - t;
+    let f = |a: f32, b: f32, c: f32, d: f32| u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d;
+    (f(p[0].0, p[1].0, p[2].0, p[3].0), f(p[0].1, p[1].1, p[2].1, p[3].1))
+}
+
+/// Send a pixmap to kitty through a temp file it deletes itself (the documented `t=t` transport).
+pub fn transmit(out: &mut Vec<u8>, pm: &Pixmap, id: u32, n: u64, action: &str) {
+    let raw: Vec<u8> = pm.pixels().iter().flat_map(|p| { let c = p.demultiply(); [c.red(), c.green(), c.blue(), c.alpha()] }).collect();
+    let path = format!("/dev/shm/tty-graphics-protocol-claudarium-{}-{n}", std::process::id());
+    let ok = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).and_then(|mut f| f.write_all(&raw));
+    if ok.is_ok() { let _ = write!(out, "\x1b_Ga={action},q=2,f=32,t=t,s={},v={},i={id};{}\x1b\\", pm.width(), pm.height(), B64.encode(&path)); }
+}

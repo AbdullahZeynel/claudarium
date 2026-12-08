@@ -1,5 +1,7 @@
+mod canvas;
 mod git;
 mod layout;
+mod mascot;
 mod model;
 mod proto;
 mod server;
