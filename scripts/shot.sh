@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Screenshot the app in an invisible nested Hyprland (headless output). Nothing appears on the live desktop.
+#   scripts/shot.sh OUT.png SECONDS [claudarium args...]      real kitty window, 1920x1080
+#   DEMO=1 scripts/shot.sh OUT.png SECONDS DIR                demo events, labelled as such
+#   KEYS="ctrl+space 2" types keys two seconds before the picture
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"; OUT="$(realpath -m "$1")"; SECS="$2"; shift 2
+B="$ROOT/target/${PROFILE:-debug}/claudarium"; T="$(mktemp -d)"; DIR="${*: -1}"
+cat > "$T/h.lua" <<L
+hl.config({ ecosystem = { no_update_news = true, no_donation_nag = true }, misc = { disable_hyprland_logo = true, disable_splash_rendering = true }, general = { gaps_in = 0, gaps_out = 0, border_size = 0 }, animations = { enabled = false } })
+hl.monitor({ output = "SHOT-1", mode = "1920x1080@60", position = "0x0", scale = 1 })
+hl.on("hyprland.start", function() hl.exec_cmd("hyprctl output create headless SHOT-1; sleep 0.4; for o in \$(hyprctl monitors -j | jq -r '.[].name' | grep -v '^SHOT-1\$'); do hyprctl output remove \$o; done") end)
+L
+before="$(hyprctl instances -j | jq -r '.[].instance' | sort)"
+setsid -f dbus-run-session -- start-hyprland -- -c "$T/h.lua" > "$T/h.log" 2>&1 < /dev/null
+SIG=""; for _ in $(seq 40); do sleep 0.25; SIG="$(comm -13 <(echo "$before") <(hyprctl instances -j | jq -r '.[].instance' | sort) | head -1)"; [ -n "$SIG" ] && break; done
+[ -n "$SIG" ] || { tail "$T/h.log"; exit 1; }
+I="$(hyprctl instances -j | jq -c --arg s "$SIG" '.[] | select(.instance==$s)')"; PG="$(ps -o pgid= -p "$(jq .pid <<<"$I")" | tr -d ' ')"
+trap 'kill $K $S 2>/dev/null; kill -TERM -- "-$PG" 2>/dev/null; [ -n "${DEMO:-}" ] && "$B" stop "$DIR" 2>/dev/null; rm -rf "$T"' EXIT
+export WAYLAND_DISPLAY="$(jq -r .wl_socket <<<"$I")"; K=""; S=""
+sleep 1.5
+if [ -n "${DEMO:-}" ]; then "$B" serve-program "$DIR" -- env PROFILE="${PROFILE:-debug}" MANY="${MANY:-}" "$ROOT/tests/demo.sh" & S=$!; sleep 0.5; fi
+kitty --config NONE -o font_family="JetBrainsMono Nerd Font" -o font_size="${FONT:-11}" -o allow_remote_control=socket-only --listen-on "unix:$T/k" "$B" "$@" > "$T/k.log" 2>&1 & K=$!
+sleep "$SECS"
+for k in ${KEYS:-}; do kitten @ --to "unix:$T/k" send-key "$k"; sleep 0.3; done
+[ -n "${KEYS:-}" ] && sleep 2
+[ -n "${CPU:-}" ] && { p=$(pgrep -P $K -f claudarium | head -1); a=$(awk '{print $14+$15}' /proc/$p/stat); ka=$(awk '{print $14+$15}' /proc/$K/stat); sleep 5; echo "cpu: app $(( ($(awk '{print $14+$15}' /proc/$p/stat)-a)/5 ))% kitty $(( ($(awk '{print $14+$15}' /proc/$K/stat)-ka)/5 ))% rss $(awk '/VmRSS/{print $2/1024}' /proc/$p/status) MB"; }
+grim -o SHOT-1 "$OUT"; cat "$T/k.log"; echo "saved $OUT"

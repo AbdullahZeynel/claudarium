@@ -1,0 +1,518 @@
+//! One window: connects to the daemon, draws panels, sends input. Several windows can share a session.
+use crate::{canvas::*, git::{self, Repo}, layout::{self, Handle, Kind, Node}, mascot::{self, Act, Ledge, Pet, Pose, Who}, model::*, proto::*, server, term};
+use anyhow::{Context, Result};
+use base64::{Engine, prelude::BASE64_STANDARD as B64};
+use crossterm::{cursor, event::{self, *}, execute, terminal};
+use ratatui::{Terminal, backend::CrosstermBackend, buffer::Buffer, layout::{Position, Rect}, style::{Modifier, Style}, text::{Line, Span}, widgets::{Block, BorderType, Clear, Paragraph, Widget, Wrap}};
+use std::{collections::{HashMap, HashSet}, io::{BufRead, BufReader, Write, stdout}, os::unix::net::UnixStream, path::{Path, PathBuf}, process::{Command, Stdio}, sync::mpsc::{Receiver, channel}, thread, time::{Duration, Instant}};
+
+const MENU: [(&str, &str); 19] = [("Tab", "next panel"), ("c", "focus Claude"), ("1-7", "layouts: development, agents, git, brain, focus, ambient, overnight"), ("z", "maximize / restore"),
+    ("x", "hide panel"), ("a", "add a panel beside this one"), ("A", "add a panel below this one"), ("w", "swap with next panel"), ("← →", "narrower / wider"), ("↑ ↓", "shorter / taller"),
+    ("d", "detach panel to its own window"), ("s", "save this layout"), ("m", "residents on / off"), ("r", "reduced motion on / off"), ("g", "pixel graphics on / off"),
+    ("R", "replay this session's events"), ("e", "open selected file in $EDITOR"), ("q", "close window, session keeps running"), ("Q", "end the session")];
+
+fn st_color(s: St) -> Rgb { match s { St::Running => CLAY, St::Waiting => GOLD, St::Done => SAGE, St::Failed => ROSE, St::Idle => SAND, St::Cancelled | St::Unknown => DIM } }
+fn cut(s: &str, n: usize) -> String { if s.chars().count() <= n { s.into() } else { s.chars().take(n.saturating_sub(1)).chain(['…']).collect() } }
+fn ago(s: i64) -> String { match s { s if s < 60 => "now".into(), s if s < 3600 => format!("{}m", s / 60), s if s < 86400 => format!("{}h", s / 3600), s => format!("{}d", s / 86400) } }
+fn span(ms: u64) -> String { let s = ms / 1000; if s < 60 { format!("{s}s") } else if s < 3600 { format!("{}m{:02}s", s / 60, s % 60) } else { format!("{}h{:02}m", s / 3600, s / 60 % 60) } }
+fn model_name(m: Option<&str>) -> String { m.map_or("model not reported".into(), |m| m.trim_start_matches("claude-").to_owned()) }
+fn ease(t: f32) -> f32 { let t = t.clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) }
+
+#[derive(PartialEq)]
+enum Mode { Normal, Menu, Add(bool), Replay(usize) }
+
+struct Pulse { agent: String, down: bool, at: f32 }
+
+pub struct App {
+    sock: UnixStream, cwd: PathBuf, demo: bool, vt: vt100::Parser, live: bool, exited: Option<Option<u32>>,
+    state: State, repo: Repo, known: HashSet<String>, born: HashMap<String, f32>, diff: (String, Vec<String>),
+    layout: Node, max: Option<Kind>, focus: Kind, mode: Mode, sel: HashMap<&'static str, usize>,
+    areas: Vec<(Kind, Rect)>, handles: Vec<Handle>, drag: Option<Handle>, nodes: Vec<(Rect, usize)>,
+    pulses: Vec<Pulse>, seen: HashMap<String, f32>, touched: HashMap<String, (f32, bool)>,
+    pets: Vec<Pet>, show_pets: bool, calm: bool, kitty: bool, cw: f32, ch: f32, now: f32,
+    sprites: HashMap<(Who, Pose), u32>, placed: Vec<Option<u32>>, images: Vec<u32>, n: u64, note: (String, f32), detached: bool, quit: bool,
+}
+
+fn config() -> Result<PathBuf> { Ok(server::state_dir()?.join("layout.json")) }
+
+impl App {
+    fn send(&mut self, m: ToServer) { if server::send(&mut self.sock, &m).is_err() { self.say("the session is gone") } }
+    fn say(&mut self, s: &str) { self.note = (s.into(), self.now + 4.0) }
+    fn sel(&self, k: Kind) -> usize { self.sel.get(k.title()).copied().unwrap_or(0) }
+    fn area(&self, k: Kind) -> Option<Rect> { self.areas.iter().find(|a| a.0 == k).map(|a| Rect::new(a.1.x + 1, a.1.y + 1, a.1.width - 2, a.1.height - 2)) }
+
+    fn relayout(&mut self, size: Rect) {
+        let body = Rect::new(0, 2, size.width, size.height.saturating_sub(3));
+        self.areas.clear(); self.handles.clear();
+        match self.max { Some(k) => self.areas.push((k, body)), None => self.layout.place(body, &mut vec![], &mut self.areas, &mut self.handles) }
+        if !self.areas.iter().any(|a| a.0 == self.focus) { if let Some(a) = self.areas.first() { self.focus = a.0 } }
+    }
+    /// The window that shows Claude decides its size.
+    fn fit_claude(&mut self) { if let Some(r) = self.area(Kind::Claude) { self.send(ToServer::Resize(r.width, r.height)) } }
+
+    fn event(&mut self, e: Ev) {
+        for fx in self.state.apply(&e) {
+            if !self.live { continue }
+            let act = match fx {
+                Fx::Delegate(id) => { self.pulses.push(Pulse { agent: id, down: true, at: self.now }); None }
+                Fx::Result(id) => { self.pulses.push(Pulse { agent: id, down: false, at: self.now }); None }
+                Fx::File { path, write } => { self.touched.insert(path, (self.now, write)); None }
+                Fx::Finished => Some((Act::Cheer, 2.6)), Fx::Failed => Some((Act::Sad, 5.0)), Fx::NeedsYou => Some((Act::Wave, 6.0)), Fx::Prompt => Some((Act::Wave, 1.4)),
+            };
+            if let Some((a, s)) = act { for p in &mut self.pets { p.set(a, s) } }
+        }
+    }
+
+    fn pick(&mut self, down: bool) {
+        let len = match self.focus { Kind::Network => self.state.agents.len(), Kind::Git => self.repo.commits.len(), Kind::Timeline => self.state.timeline.len(),
+            Kind::Workspace => self.repo.files.len(), Kind::Diff => self.diff.1.len(), _ => 0 };
+        let s = self.sel.entry(self.focus.title()).or_default();
+        *s = if down { (*s + 1).min(len.saturating_sub(1)) } else { s.saturating_sub(1) };
+        if matches!(self.focus, Kind::Git | Kind::Workspace) { self.load_diff() }
+    }
+    fn load_diff(&mut self) {
+        let (key, out) = if self.focus == Kind::Workspace {
+            let Some((xy, f)) = self.repo.files.get(self.sel(Kind::Workspace)).cloned() else { return };
+            (format!("{xy} {f}"), git::git(&self.cwd, &["diff", "HEAD", "--", &f]).filter(|d| !d.is_empty()).unwrap_or_else(|| "untracked or no text diff".into()))
+        } else {
+            let Some(c) = self.repo.commits.get(self.sel(Kind::Git)) else { return };
+            (c.hash.clone(), git::git(&self.cwd, &["show", "--stat", "--patch", "--format=%h  %an, %ar%n%n%B", &c.hash]).unwrap_or_default())
+        };
+        if self.diff.0 != key { self.diff = (key, out.lines().take(3000).map(|l| l.replace('\t', "    ")).collect()); self.sel.insert(Kind::Diff.title(), 0); }
+    }
+
+    fn command(&mut self, k: KeyEvent) {
+        self.mode = Mode::Normal;
+        let order: Vec<Kind> = self.areas.iter().map(|a| a.0).collect();
+        let next = order.iter().position(|k| *k == self.focus).and_then(|i| order.get((i + 1) % order.len())).copied().unwrap_or(self.focus);
+        let f = self.focus;
+        match k.code {
+            KeyCode::Tab => self.focus = next,
+            KeyCode::Char('c') => { self.focus = Kind::Claude; if !self.layout.has(Kind::Claude) { self.layout = layout::preset("development").unwrap_or(Node::Panel(Kind::Claude)) } self.max = None }
+            KeyCode::Char(c @ '1'..='7') => { if let Some(l) = layout::preset(layout::PRESETS[c as usize - '1' as usize]) { self.layout = l; self.max = None } }
+            KeyCode::Char('z') => self.max = if self.max.is_some() { None } else { Some(f) },
+            KeyCode::Char('x') => if self.areas.len() > 1 { self.layout.remove(f); self.max = None },
+            KeyCode::Char('a') => self.mode = Mode::Add(true),
+            KeyCode::Char('A') => self.mode = Mode::Add(false),
+            KeyCode::Char('w') => self.layout.swap(f, next),
+            KeyCode::Left | KeyCode::Right => { self.layout.grow(f, true, if k.code == KeyCode::Right { 0.04 } else { -0.04 }); self.mode = Mode::Menu }
+            KeyCode::Up | KeyCode::Down => { self.layout.grow(f, false, if k.code == KeyCode::Down { 0.05 } else { -0.05 }); self.mode = Mode::Menu }
+            KeyCode::Char('d') => {
+                let r = std::env::current_exe().and_then(|e| Command::new("kitty").arg(e).arg("--panel").arg(format!("{f:?}").to_lowercase()).arg(&self.cwd).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn());
+                match r { Ok(_) => if self.areas.len() > 1 { self.layout.remove(f); self.max = None }, Err(e) => self.say(&format!("could not open kitty: {e}")) }
+            }
+            KeyCode::Char('s') => { let r = config().and_then(|p| Ok(std::fs::write(p, serde_json::to_vec_pretty(&self.layout)?)?)); self.say(&r.map_or_else(|e| e.to_string(), |_| "layout saved".into())) }
+            KeyCode::Char('m') => self.show_pets = !self.show_pets,
+            KeyCode::Char('r') => { self.calm = !self.calm; self.say(if self.calm { "reduced motion on" } else { "reduced motion off" }) }
+            KeyCode::Char('g') => self.kitty = !self.kitty,
+            KeyCode::Char('R') => self.mode = Mode::Replay(self.state.timeline.len()),
+            KeyCode::Char('e') => self.say("select a file in Workspace; opening files comes with the attachment tray"),
+            KeyCode::Char('q') => self.quit = true,
+            KeyCode::Char('Q') => { self.send(ToServer::Stop); self.quit = true }
+            _ => {}
+        }
+    }
+
+    fn input(&mut self, e: Event) {
+        match e {
+            Event::Key(k) if k.kind != KeyEventKind::Release => {
+                let leader = k.modifiers.contains(KeyModifiers::CONTROL) && matches!(k.code, KeyCode::Char(' '));
+                match self.mode {
+                    Mode::Menu => return if leader { self.mode = Mode::Normal } else { self.command(k) },
+                    Mode::Add(h) => { if let KeyCode::Char(c @ '0'..='9') = k.code { let new = Kind::ALL[c as usize - '0' as usize]; if !self.layout.has(new) { self.layout.split(self.focus, new, h); self.focus = new } } return self.mode = Mode::Normal }
+                    Mode::Replay(n) => return self.mode = match k.code { KeyCode::Left => Mode::Replay(n.saturating_sub(1)), KeyCode::Right => Mode::Replay((n + 1).min(self.state.timeline.len())), KeyCode::Home => Mode::Replay(0), _ => Mode::Normal },
+                    Mode::Normal => {}
+                }
+                if leader { self.mode = Mode::Menu }
+                else if self.focus == Kind::Claude { let b = term::key(k, self.vt.screen().application_cursor()); self.send(ToServer::Input(B64.encode(b))) }
+                else { match k.code {
+                    KeyCode::Down | KeyCode::Char('j') => self.pick(true), KeyCode::Up | KeyCode::Char('k') => self.pick(false),
+                    KeyCode::PageDown => (0..15).for_each(|_| self.pick(true)), KeyCode::PageUp => (0..15).for_each(|_| self.pick(false)),
+                    KeyCode::Enter if matches!(self.focus, Kind::Git | Kind::Workspace) => { self.load_diff(); if !self.layout.has(Kind::Diff) { self.layout.split(self.focus, Kind::Diff, true); } }
+                    KeyCode::Esc => self.focus = Kind::Claude, KeyCode::Char('?') => self.mode = Mode::Menu, _ => {}
+                } }
+            }
+            Event::Paste(s) if self.focus == Kind::Claude => {
+                let s = if self.vt.screen().bracketed_paste() { format!("\x1b[200~{}\x1b[201~", s.replace("\x1b[201~", "")) } else { s };
+                self.send(ToServer::Input(B64.encode(s)));
+            }
+            Event::Mouse(m) => self.mouse(m),
+            Event::FocusGained => self.fit_claude(),
+            _ => {}
+        }
+    }
+
+    fn mouse(&mut self, m: MouseEvent) {
+        let at = Position::new(m.column, m.row);
+        if let Some(h) = &self.drag {
+            match m.kind {
+                MouseEventKind::Drag(_) => { let h = h.clone(); let f = if h.horizontal { (m.column - h.span.x.min(m.column)) as f32 / h.span.width as f32 } else { (m.row - h.span.y.min(m.row)) as f32 / h.span.height as f32 }; self.layout.drag(&h.path, h.i, f) }
+                MouseEventKind::Up(_) => self.drag = None, _ => {}
+            }
+            return;
+        }
+        if let MouseEventKind::Down(_) = m.kind {
+            if let Some(p) = self.pets.iter_mut().find(|p| self.show_pets && (p.x / self.cw - m.column as f32).abs() < 3.0 && (p.y / self.ch - m.row as f32 - 0.5).abs() < 1.2) { return p.set(Act::Wave, 2.5) }
+            if let Some(h) = self.handles.iter().find(|h| h.at.contains(at)) { return self.drag = Some(h.clone()) }
+            if let Some(a) = self.areas.iter().find(|a| a.1.contains(at)) { self.focus = a.0 }
+            if let Some(n) = self.nodes.iter().find(|n| n.0.contains(at)) { self.sel.insert(Kind::Network.title(), n.1); }
+            if let (Kind::Git, Some(r)) = (self.focus, self.area(Kind::Git)) { if r.contains(at) { let i = (m.row - r.y) as usize + self.git_top(r) ; if i > 0 { self.sel.insert(Kind::Git.title(), (i - 1).min(self.repo.commits.len().saturating_sub(1))); self.load_diff() } } }
+        }
+        let Some(k) = self.areas.iter().find(|a| a.1.contains(at)).map(|a| a.0) else { return };
+        if k == Kind::Claude {
+            if let Some(r) = self.area(k).filter(|r| r.contains(at)) { if let Some(b) = term::mouse(m, m.column - r.x, m.row - r.y, self.vt.screen()) { self.send(ToServer::Input(B64.encode(b))) } }
+        } else if matches!(m.kind, MouseEventKind::ScrollDown | MouseEventKind::ScrollUp) { self.focus = k; for _ in 0..3 { self.pick(m.kind == MouseEventKind::ScrollDown) } }
+    }
+    fn git_top(&self, r: Rect) -> usize { (self.sel(Kind::Git) + 3).saturating_sub(r.height as usize) }
+
+    fn lines(&self, k: Kind, r: Rect) -> Vec<Line<'static>> {
+        let w = r.width as usize;
+        let s = |t: String, c: Rgb| Span::styled(t, Style::new().fg(cell(c)));
+        let mut v: Vec<Line> = vec![];
+        match k {
+            Kind::Workspace => {
+                v.push(Line::from(s(cut(&self.cwd.to_string_lossy(), w), CREAM)));
+                if self.repo.is_repo {
+                    v.push(Line::from(vec![s(format!("{} ", self.repo.branch), CLAY), s(format!("staged {}  changed {}  new {}", self.repo.staged, self.repo.unstaged, self.repo.untracked), SAND)]));
+                    if self.repo.worktrees.len() > 1 { v.push(Line::from(s(format!("{} worktrees", self.repo.worktrees.len()), SAND))) }
+                } else { v.push(Line::from(s("not a git repository".into(), DIM))) }
+                v.push(Line::default());
+                if self.repo.is_repo && self.repo.files.is_empty() { v.push(Line::from(s("working tree clean".into(), SAGE))) }
+                let sel = self.sel(k);
+                for (i, (xy, f)) in self.repo.files.iter().enumerate().skip((sel + 6).saturating_sub(r.height as usize)) {
+                    let hot = self.touched.iter().any(|(p, t)| p.ends_with(f.as_str()) && self.now - t.0 < 4.0);
+                    v.push(Line::from(vec![s(if i == sel && self.focus == k { "› ".into() } else { "  ".into() }, CLAY), s(format!("{xy} "), if xy == "??" { SKY } else { GOLD }), s(cut(f, w.saturating_sub(5)), if hot { CLAY } else { CREAM })]));
+                }
+            }
+            Kind::Inspector => {
+                let Some(a) = self.state.agents.get(self.sel(Kind::Network)) else { return v };
+                let end = a.end.unwrap_or_else(server::now_ms);
+                v.push(Line::from(s(a.title.clone(), CREAM).patch_style(Style::new().add_modifier(Modifier::BOLD))));
+                v.push(Line::from(s(format!("{} · {}", a.kind, model_name(a.model.as_deref())), SAND)));
+                v.push(Line::from(vec![s(format!("{} {}", a.st.glyph(), a.st.label()), st_color(a.st)), s(if a.start > 0 { format!("  {}", span(end.saturating_sub(a.start))) } else { String::new() }, DIM)]));
+                if !a.doing.is_empty() { v.push(Line::from(s(a.doing.clone(), CLAY))) }
+                if let Some(t) = &a.result { v.push(Line::default()); v.push(Line::from(s(t.clone(), CREAM))) }
+                if !a.files.is_empty() { v.push(Line::default()); v.push(Line::from(s("files it edited".into(), DIM))); for f in a.files.iter().rev().take(6) { v.push(Line::from(s(cut(f.strip_prefix(&*self.cwd.to_string_lossy()).unwrap_or(f).trim_start_matches('/'), w), GOLD))) } }
+                if !a.log.is_empty() { v.push(Line::default()); for (_, l) in a.log.iter().rev().take(r.height as usize) { v.push(Line::from(s(cut(l, w), SAND))) } }
+            }
+            Kind::Timeline => {
+                let (n, sel) = (self.state.timeline.len(), self.sel(k));
+                if n == 0 { v.push(Line::from(s("Events appear here once Claude starts working.".into(), DIM))) }
+                let t0 = self.state.timeline.first().map_or(0, |e| e.ts);
+                for e in self.state.timeline.iter().rev().skip(sel).take(r.height as usize) {
+                    let c = match e.kind.as_str() { "PermissionRequest" => GOLD, "PostToolUseFailure" | "StopFailure" => ROSE, "SubagentStart" | "SubagentStop" => SKY, "Stop" | "TaskCompleted" => SAGE, "UserPromptSubmit" => CLAY, _ => SAND };
+                    let what = e.text.clone().or_else(|| e.path.clone()).unwrap_or_default();
+                    v.push(Line::from(vec![s(format!("{:>7} ", span(e.ts - t0)), DIM), s(format!("{} ", e.tool.clone().filter(|_| e.kind.contains("Tool")).unwrap_or(e.kind.clone())), c), s(cut(&what, w.saturating_sub(24)), CREAM)]));
+                }
+            }
+            Kind::Tasks => {
+                if self.state.tasks.is_empty() { v.push(Line::from(s("Claude has not created tasks in this session.".into(), DIM))) }
+                for t in &self.state.tasks { v.push(Line::from(vec![s(if t.done { "✓ ".into() } else { "○ ".into() }, if t.done { SAGE } else { CLAY }), s(cut(&t.title, w.saturating_sub(2)), if t.done { DIM } else { CREAM })])) }
+            }
+            Kind::Diff => {
+                if self.diff.1.is_empty() { v.push(Line::from(s("Select a commit in Git or a file in Workspace.".into(), DIM))) }
+                for l in self.diff.1.iter().skip(self.sel(k)).take(r.height as usize) {
+                    let c = if l.starts_with("@@") { SKY } else if l.starts_with("diff ") || l.starts_with("+++") || l.starts_with("---") { GOLD } else if l.starts_with('+') { SAGE } else if l.starts_with('-') { ROSE } else { CREAM };
+                    v.push(Line::from(s(cut(l, w), c)));
+                }
+            }
+            _ => v.push(Line::from(s("This panel is not built yet.".into(), DIM))),
+        }
+        v
+    }
+
+    /// Agent cards: tidy tree when it fits, otherwise an indented list.
+    fn network(&mut self, r: Rect, buf: &mut Buffer, cv: &mut Canvas, st: &State) {
+        let (cw, ch) = (self.cw, self.ch);
+        let n = st.agents.len();
+        let kids = |id: &str| (0..n).filter(|i| st.agents[*i].parent.as_deref() == Some(id) && st.agents[*i].id != id).collect::<Vec<_>>();
+        fn place(i: usize, d: usize, x: &mut f32, st: &State, kids: &dyn Fn(&str) -> Vec<usize>, out: &mut Vec<(usize, f32, usize)>) -> f32 {
+            let k = if d < 8 { kids(&st.agents[i].id) } else { vec![] };
+            let c = if k.is_empty() { *x += 1.0; *x - 1.0 } else { let v: Vec<f32> = k.iter().map(|k| place(*k, d + 1, x, st, kids, out)).collect(); (v[0] + v[v.len() - 1]) / 2.0 };
+            out.push((i, c, d)); c
+        }
+        let (mut pos, mut leaves) = (vec![], 0.0);
+        place(0, 0, &mut leaves, st, &kids, &mut pos);
+        let deep = pos.iter().map(|p| p.2).max().unwrap_or(0) as u16 + 1;
+        let (bw, bh) = (24u16.min(r.width / (leaves as u16).max(1)).saturating_sub(1), 4u16);
+        let tree = bw >= 19 && deep * (bh + 2) <= r.height + 2;
+        let top = (self.sel(Kind::Network) as u16 + 1).saturating_sub(r.height / 3);
+        pos.sort_by_key(|p| p.0);
+        if !tree { // depth-first order for the list
+            fn walk(i: usize, d: usize, st: &State, kids: &dyn Fn(&str) -> Vec<usize>, out: &mut Vec<(usize, f32, usize)>) { out.push((i, 0.0, d)); if d < 8 { for k in kids(&st.agents[i].id) { walk(k, d + 1, st, kids, out) } } }
+            pos.clear(); walk(0, 0, st, &kids, &mut pos);
+        }
+        let boxes: Vec<(usize, Rect)> = pos.iter().enumerate().filter_map(|(row, (i, c, d))| {
+            let b = if tree {
+                let slot = r.width as f32 / leaves;
+                let gap = ((r.height + 2 - deep * (bh + 2)) / (deep + 1)).min(3);
+                Rect::new(r.x + ((c + 0.5) * slot - bw as f32 / 2.0).max(0.0) as u16, r.y + gap + *d as u16 * (bh + 2 + gap), bw, bh)
+            } else { Rect::new(r.x + 1 + (*d as u16).min(5) * 3, (r.y + row as u16 * 3).checked_sub(top * 3)?, r.width.saturating_sub(2 + (*d as u16).min(5) * 3), 2) };
+            (b.y >= r.y && b.bottom() <= r.bottom()).then_some((*i, b))
+        }).collect();
+        let px = |b: &Rect| ((b.x - r.x) as f32 * cw, (b.y - r.y) as f32 * ch, b.width as f32 * cw, b.height as f32 * ch);
+        let wire = |a: &Rect, b: &Rect, i: usize| {
+            let ((ax, ay, aw, ah), (bx, by, bwid, _)) = (px(a), px(b));
+            let sway = if self.calm { 0.0 } else { (self.now * 0.45 + i as f32 * 1.7).sin() * 5.0 };
+            if tree { let (x0, y0, x1, y1) = (ax + aw / 2.0, ay + ah, bx + bwid / 2.0, by); let m = (y1 - y0) * 0.6; [(x0, y0), (x0 + sway, y0 + m), (x1 - sway, y1 - m), (x1, y1)] }
+            else { let (x0, y0, y1) = (ax + 14.0, ay + ah, by + ch); [(x0, y0), (x0, y1), (x0, y1), (bx, y1)] }
+        };
+        for (i, b) in &boxes {
+            let a = &st.agents[*i];
+            let Some(p) = a.parent.as_ref().and_then(|p| boxes.iter().find(|x| st.agents[x.0].id == *p)) else { continue };
+            let w = wire(&p.1, b, *i);
+            let grow = ease((self.now - self.seen.get(&a.id).copied().unwrap_or(-9.0)) / 0.8);
+            let c = mix(LINE, st_color(a.st), if a.st == St::Running { 0.75 } else { 0.4 });
+            let mut last = w[0];
+            for s in 1..=24 { let t = s as f32 / 24.0; if t > grow { break } let q = at(w, t); cv.line(last, q, 2.0, c, 1.0); last = q }
+            for pulse in self.pulses.iter().filter(|x| x.agent == a.id) { // real delegation or result, travelling in its real direction
+                let t = (self.now - pulse.at) / 5.0;
+                for tail in 0..7 { let t = t - tail as f32 * 0.018; if (0.0..=1.0).contains(&t) { let e = ease(t); let q = at(w, if pulse.down { e } else { 1.0 - e }); let f = 1.0 - tail as f32 / 7.0; let c = if pulse.down { CLAY } else { SAGE };
+                    if tail == 0 { cv.glow(q.0, q.1, 13.0, c, 0.7) } cv.dot(q.0, q.1, 1.2 + 2.2 * f, mix(c, CREAM, 0.5 * f), f) } }
+            }
+        }
+        self.nodes.clear();
+        for (i, b) in &boxes {
+            let (a, (x, y, w, h)) = (&st.agents[*i], px(b));
+            let c = st_color(a.st);
+            let grow = ease((self.now - self.seen.get(&a.id).copied().unwrap_or(-9.0)) / 0.8);
+            let breath = if self.calm { 0.5 } else { 0.5 + 0.5 * (self.now * 1.57 + *i as f32).sin() };
+            if matches!(a.st, St::Running | St::Waiting) { cv.glow(x + w / 2.0, y + h / 2.0, w * 0.62, c, (0.10 + 0.16 * breath) * grow) }
+            let on = self.sel(Kind::Network) == *i;
+            cv.card(x + 1.0, y + 1.0, w - 2.0, h - 2.0, 9.0, (mix([38, 34, 30], c, if a.st == St::Running { 0.14 } else { 0.05 }), grow), (if on { CREAM } else { mix(LINE, c, 0.75) }, grow));
+            let t = self.now + *i as f32 * 1.3;
+            let pose = match a.st {
+                St::Running if !self.calm => Pose { arms: ((t * 2.5) as i8 % 2, ((t * 2.5) as i8 + 1) % 2), look: ((t * 0.6) as i8 % 3) - 1, eyes: if t % 4.1 > 3.95 { mascot::Eyes::Shut } else { mascot::Eyes::Open }, ..Pose::default() },
+                St::Waiting => Pose { arms: (0, -2 - 2 * ((t * 2.0) as i8 % 2)), ..Pose::default() },
+                St::Done => Pose { low: 2, arms: (1, 1), eyes: mascot::Eyes::Happy, ..Pose::default() },
+                St::Failed => Pose { low: 1, arms: (2, 2), eyes: mascot::Eyes::Shut, ..Pose::default() }, _ => Pose::default() };
+            let sc = if tree { (h - 10.0) / mascot::H as f32 } else { h / mascot::H as f32 }.min(3.0);
+            cv.sprite(&mascot::draw(mascot::who(a.model.as_deref()), &pose), x + 6.0, y + h - sc * mascot::H as f32 - if tree { 4.0 } else { 0.0 }, sc, grow * if a.st == St::Done { 0.75 } else { 1.0 });
+            if grow > 0.6 {
+                let tx = b.x + ((6.0 + sc * mascot::W as f32) / cw).ceil() as u16;
+                let tw = b.right().saturating_sub(tx + 1) as usize;
+                let doing = if a.doing.is_empty() { a.st.label().to_owned() } else { a.doing.clone() };
+                let rows = if tree { vec![(cut(&a.title, tw), CREAM), (cut(&model_name(a.model.as_deref()), tw), SAND), (cut(&format!("{} {}", a.st.glyph(), doing), tw), c)] } else { vec![(cut(&a.title, tw), CREAM), (cut(&format!("{} {} · {}", a.st.glyph(), model_name(a.model.as_deref()), doing), tw), c)] };
+                for (k, (t, c)) in rows.into_iter().enumerate() { buf.set_string(tx, b.y + k as u16 + (tree && bh > 3) as u16 * 0, t, Style::new().fg(cell(c))); }
+            }
+            self.nodes.push((*b, *i));
+        }
+        if n == 1 && r.height > 9 { buf.set_string(r.x + 1, r.bottom() - 1, cut("Subagents will branch out from here when Claude starts them.", r.width as usize - 2), Style::new().fg(cell(DIM))); }
+    }
+
+    fn graph(&mut self, r: Rect, buf: &mut Buffer, cv: &mut Canvas) {
+        if !self.repo.is_repo { buf.set_string(r.x + 1, r.y, "not a git repository", Style::new().fg(cell(DIM))); return }
+        let (cw, ch) = (self.cw, self.ch);
+        let (top, sel) = (self.git_top(r), self.sel(Kind::Git));
+        let lanes = self.repo.commits.iter().skip(top).take(r.height as usize).flat_map(|c| c.edges.iter().map(|e| e.0.max(e.1)).chain([c.lane])).max().unwrap_or(0).min(9);
+        let x = |l: usize| 9.0 + l.min(10) as f32 * cw * 1.5;
+        let tx = r.x + ((x(lanes) + 10.0) / cw).ceil() as u16;
+        let y = |row: usize| (row as f32 + 0.5) * ch - top as f32 * ch;
+        let now = server::now_ms() as i64 / 1000;
+        let head = self.repo.commits.iter().position(|c| c.hash == self.repo.head);
+        let dirty = self.repo.staged + self.repo.unstaged + self.repo.untracked;
+        let pulse = if self.calm { 0.5 } else { 0.5 + 0.5 * (self.now * 1.4).sin() };
+        if top == 0 { // row 0 is the working tree, never a commit
+            let l = head.map_or(0, |h| self.repo.commits[h].lane);
+            if dirty > 0 { cv.ring(x(l), y(0), 3.6, 1.5, GOLD, 0.6 + 0.4 * pulse); if head == Some(0) { for k in 0..3 { let a = y(0) + 5.0 + k as f32 * 4.0; cv.line((x(l), a), (x(l), a + 1.5), 1.5, GOLD, 0.6) } } }
+            let t = if dirty > 0 { format!("{dirty} uncommitted on {}", self.repo.branch) } else { format!("{} · clean", self.repo.branch) };
+            buf.set_string(tx, r.y, cut(&t, r.right().saturating_sub(tx) as usize), Style::new().fg(cell(if dirty > 0 { GOLD } else { SAGE })));
+        }
+        for (i, c) in self.repo.commits.iter().enumerate().skip(top.saturating_sub(1)).take(r.height as usize + 1) {
+            let yy = y(i + 1);
+            for (a, b, l) in &c.edges { let (p, q) = ((x(*a), yy), (x(*b), yy + ch)); cv.curve([p, (p.0, yy + ch * 0.6), (q.0, yy + ch * 0.4), q], 2.0, LANES[l % 6], 0.8) }
+        }
+        for (i, c) in self.repo.commits.iter().enumerate().skip(top.saturating_sub(1)) {
+            let (yy, row) = (y(i + 1), (i + 1).wrapping_sub(top));
+            if row >= r.height as usize { if i + 1 > top { break } continue }
+            let (col, xx) = (LANES[c.lane % 6], x(c.lane));
+            let born = self.born.get(&c.hash).map_or(1.0, |t| ease((self.now - t) / 1.3));
+            if born < 1.0 { cv.glow(xx, yy, 26.0 * born, col, 1.0 - born); cv.ring(xx, yy, 4.0 + 16.0 * born, 1.5, CREAM, 1.0 - born) }
+            if Some(i) == head { cv.glow(xx, yy, 11.0 + 2.0 * pulse, col, 0.35 + 0.25 * pulse); cv.dot(xx, yy, 5.0 * born, col, 1.0); cv.dot(xx, yy, 2.2 * born, BG, 1.0) }
+            else if c.parents.len() > 1 { cv.dot(xx, yy, 4.2 * born, col, 1.0); cv.dot(xx, yy, 2.6 * born, BG, 1.0) } else { cv.dot(xx, yy, 3.7 * born, col, 1.0) }
+            let (yc, mut cx) = (r.y + row as u16, tx);
+            let when = ago(now - c.time);
+            let end = r.right().saturating_sub(when.len() as u16 + 1);
+            for f in c.refs.iter().take(2) { let t = cut(&format!(" {} ", f.replace("HEAD -> ", "")), 22); if cx + (t.chars().count() as u16) < end { buf.set_string(cx, yc, &t, Style::new().fg(cell(BG)).bg(cell(if f.starts_with("tag") { GOLD } else { col }))); cx += t.chars().count() as u16 + 1 } }
+            let on = i == sel && self.focus == Kind::Git;
+            buf.set_string(cx, yc, cut(&c.subject, end.saturating_sub(cx + 1) as usize), Style::new().fg(cell(if on { CLAY } else { CREAM })).add_modifier(if on { Modifier::BOLD } else { Modifier::empty() }));
+            buf.set_string(end, yc, when, Style::new().fg(cell(DIM)));
+        }
+    }
+
+    fn header(&self, buf: &mut Buffer, w: u16) {
+        let name = self.cwd.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        buf.set_line(1, 0, &Line::from(vec![Span::styled("claudarium", Style::new().fg(cell(CLAY)).add_modifier(Modifier::BOLD)), Span::styled(format!("  {name}"), Style::new().fg(cell(CREAM))),
+            Span::styled(if self.demo { "  DEMO DATA" } else { "" }, Style::new().fg(cell(GOLD)))]), w);
+    }
+    fn footer(&self, buf: &mut Buffer, r: Rect) {
+        let y = r.height - 1;
+        let s = &self.state.status;
+        let mut left = vec![];
+        if let Some(m) = s["model"]["display_name"].as_str() { left.push(m.to_owned()) }
+        if let Some(e) = s["effort"]["level"].as_str() { left.push(e.to_owned()) }
+        if let Some(p) = s["context_window"]["used_percentage"].as_f64() { left.push(format!("context {p:.0}%")) }
+        for (k, n) in [("five_hour", "5h"), ("seven_day", "week")] { if let Some(p) = s["rate_limits"][k]["used_percentage"].as_f64() { left.push(format!("{n} {p:.0}%")) } }
+        let a = self.state.active();
+        if a > 0 { left.push(format!("{a} working")) }
+        if let Some(c) = self.exited { left = vec![format!("Claude has exited{}. Ctrl+Space then q closes this window.", c.map_or(String::new(), |c| format!(" (code {c})")))] }
+        if self.now < self.note.1 { left = vec![self.note.0.clone()] }
+        let hint = if self.focus == Kind::Claude { "typing goes to Claude   Ctrl+Space menu " } else { "arrows select   Esc Claude   Ctrl+Space menu " };
+        buf.set_string(1, y, cut(&left.join("   "), (r.width as usize).saturating_sub(hint.len() + 3)), Style::new().fg(cell(SAND)));
+        if r.width as usize > hint.len() { buf.set_string(r.width - hint.len() as u16, y, hint, Style::new().fg(cell(DIM))); }
+    }
+
+    /// Draw cells into `buf` and graphics escapes into `gfx`.
+    fn draw(&mut self, buf: &mut Buffer, gfx: &mut Vec<u8>) -> Option<Position> {
+        let size = buf.area;
+        if size.width < 20 || size.height < 8 { buf.set_string(0, 0, "window too small", Style::new()); return None }
+        self.relayout(size);
+        self.header(buf, size.width);
+        let overlay = !matches!(self.mode, Mode::Normal | Mode::Replay(_));
+        let replay = if let Mode::Replay(n) = self.mode { let mut s = State::default(); for e in &self.state.timeline[..n.min(self.state.timeline.len())] { s.apply(e); } Some((n, s)) } else { None };
+        for a in &self.state.agents { let t = if self.live && !self.calm { self.now } else { -9.0 }; self.seen.entry(a.id.clone()).or_insert(t); }
+        let (mut cur, mut used) = (None, vec![]);
+        for (k, r) in self.areas.clone() {
+            let on = k == self.focus;
+            let title = match (&replay, k) { (Some((n, s)), Kind::Network) => format!(" Agents · REPLAY {n}/{} ({}) ←/→ ", self.state.timeline.len(), s.active()), _ => format!(" {} ", k.title()) };
+            Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(cell(if on { CLAY } else { LINE }))).title(Span::styled(title, Style::new().fg(cell(if on { CREAM } else { SAND })))).render(r, buf);
+            let inner = Rect::new(r.x + 1, r.y + 1, r.width - 2, r.height - 2);
+            match k {
+                Kind::Claude => { term::draw(self.vt.screen(), inner, buf); let (y, x) = self.vt.screen().cursor_position(); if on && !overlay && !self.vt.screen().hide_cursor() && x < inner.width && y < inner.height { cur = Some(Position::new(inner.x + x, inner.y + y)) } }
+                Kind::Network | Kind::Git => if let Some(mut cv) = Canvas::new(inner, self.cw, self.ch, self.kitty) {
+                    if k == Kind::Git { self.graph(inner, buf, &mut cv) } else { let st = replay.as_ref().map_or_else(|| self.state.clone(), |r| r.1.clone()); self.network(inner, buf, &mut cv, &st) }
+                    if !self.kitty { cv.to_cells(inner, buf) } else if !overlay {
+                        let id = 100 + k as u32; self.n += 1;
+                        let _ = write!(gfx, "\x1b[{};{}H", inner.y + 1, inner.x + 1);
+                        transmit(gfx, &cv.pm, id, self.n, "T,C=1,z=-1,p=1"); used.push(id);
+                    }
+                },
+                _ => Paragraph::new(self.lines(k, inner)).wrap(Wrap { trim: false }).render(inner, buf),
+            }
+        }
+        for id in self.images.drain(..) { if !used.contains(&id) { let _ = write!(gfx, "\x1b_Ga=d,d=I,q=2,i={id}\x1b\\"); } }
+        self.images = used;
+        self.footer(buf, size);
+        if overlay { self.menu(buf, size) }
+        self.pets_out(buf, gfx, overlay);
+        cur
+    }
+
+    fn menu(&self, buf: &mut Buffer, size: Rect) {
+        let rows: Vec<(String, String)> = if let Mode::Add(_) = self.mode { Kind::ALL.iter().enumerate().map(|(i, k)| (i.to_string(), format!("{}{}", k.title(), if self.layout.has(*k) { "  (already open)" } else { "" }))).collect() } else { MENU.iter().map(|m| (m.0.into(), m.1.into())).collect() };
+        let (w, h) = (76.min(size.width), (rows.len() as u16 + 2).min(size.height));
+        let r = Rect::new((size.width - w) / 2, (size.height - h) / 2, w, h);
+        Clear.render(r, buf);
+        Paragraph::new(rows.into_iter().map(|(k, t)| Line::from(vec![Span::styled(format!("{k:>5}  "), Style::new().fg(cell(CLAY)).add_modifier(Modifier::BOLD)), Span::styled(t, Style::new().fg(cell(CREAM)))])).collect::<Vec<_>>())
+            .block(Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(cell(CLAY))).title(format!(" {} ", self.focus.title()))).render(r, buf);
+    }
+
+    /// Residents walk along panel tops, never on a ledge whose space above belongs to Claude's terminal.
+    fn pets_out(&mut self, buf: &mut Buffer, gfx: &mut Vec<u8>, hidden: bool) {
+        let half = mascot::W as f32 * mascot::SCALE / 2.0;
+        let hide = hidden || !self.show_pets || self.detached;
+        for i in 0..self.pets.len() {
+            let (who, pose, x, y) = { let p = &self.pets[i]; (p.who, p.pose(), p.x, p.y) };
+            let old = self.placed[i];
+            if hide || y < 0.0 || !self.kitty {
+                if let Some(id) = old { let _ = write!(gfx, "\x1b_Ga=d,d=i,q=2,i={id},p={}\x1b\\", i + 1); self.placed[i] = None }
+                if !hide && y >= 0.0 { // half-block residents at one cell per two sprite pixels
+                    let g = mascot::draw(who, &pose); let (cx, cy) = ((x / self.cw) as i32 - 6, (y / self.ch) as i32 - 2);
+                    for r in 0..2 { for c in 0..12 { if cx + c >= 0 && cy + r >= 0 && ((cx + c) as u16) < buf.area.width { let px = |q: i32| g.px[((2 + r * 8 + q * 4) as usize).min(17) * g.w + c as usize * 2]; let t = &mut buf[((cx + c) as u16, (cy + r) as u16)];
+                        if t.symbol() == " " { match (px(0), px(1)) { (Some(a), Some(b)) => { t.set_symbol("▀").set_fg(cell(a)).set_bg(cell(b)); } (Some(a), None) => { t.set_symbol("▀").set_fg(cell(a)); } (None, Some(b)) => { t.set_symbol("▄").set_fg(cell(b)); } _ => {} } } } } }
+                }
+                continue;
+            }
+            let next = 1000 + self.sprites.len() as u32;
+            let id = *self.sprites.entry((who, pose)).or_insert(next);
+            if id == next {
+                let k = mascot::SCALE as u32;
+                if let Some(pm) = tiny_skia::Pixmap::new(mascot::W as u32 * k, mascot::H as u32 * k) { let mut cv = Canvas::new(Rect::new(0, 0, 1, 1), pm.width() as f32, pm.height() as f32, true).unwrap_or_else(|| unreachable!()); cv.sprite(&mascot::draw(who, &pose), 0.0, 0.0, mascot::SCALE, 1.0); self.n += 1; transmit(gfx, &cv.pm, id, self.n, "t") }
+            }
+            let (l, t) = ((x - half).max(0.0), (y - mascot::H as f32 * mascot::SCALE + 2.0).max(0.0));
+            let (cx, cy) = ((l / self.cw) as u32, (t / self.ch) as u32);
+            if let Some(o) = old.filter(|o| *o != id) { let _ = write!(gfx, "\x1b_Ga=d,d=i,q=2,i={o},p={}\x1b\\", i + 1); }
+            let _ = write!(gfx, "\x1b[{};{}H\x1b_Ga=p,q=2,i={id},p={},C=1,z=5,X={},Y={}\x1b\\", cy + 1, cx + 1, i + 1, (l - cx as f32 * self.cw) as u32, (t - cy as f32 * self.ch) as u32);
+            self.placed[i] = Some(id);
+        }
+    }
+    fn ledges(&self) -> Vec<Ledge> {
+        let cl = self.areas.iter().find(|a| a.0 == Kind::Claude).map(|a| a.1);
+        self.areas.iter().filter(|(_, r)| cl.is_none_or(|c| r.y != c.bottom() || r.right() <= c.x || r.x >= c.right()))
+            .map(|(k, r)| Ledge { x0: (r.x + if r.y == 2 { 0 } else { k.title().len() as u16 + 4 }) as f32 * self.cw, x1: r.right() as f32 * self.cw, y: (r.y as f32 + 0.45) * self.ch }).collect()
+    }
+}
+
+fn connect(sock: &Path) -> Result<(UnixStream, Receiver<ToClient>)> {
+    let mut s = UnixStream::connect(sock).context("could not reach the session")?;
+    server::send(&mut s, &ToServer::Watch)?;
+    let (tx, rx) = channel();
+    let r = BufReader::new(s.try_clone()?);
+    thread::spawn(move || for l in r.lines() { let Ok(l) = l else { return }; if let Ok(m) = serde_json::from_str(&l) { if tx.send(m).is_err() { return } } });
+    Ok((s, rx))
+}
+
+pub fn run(cwd: PathBuf, sock: &Path, panel: Option<Kind>, start: Option<Node>) -> Result<()> {
+    let (conn, rx) = connect(sock)?;
+    let kitty = std::env::var_os("KITTY_WINDOW_ID").is_some() && std::env::var_os("SSH_CONNECTION").is_none();
+    let saved = config().ok().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok());
+    let layout = panel.map(Node::Panel).or(start).or(saved).or_else(|| layout::preset("development")).unwrap_or(Node::Panel(Kind::Claude));
+    let pets = vec![Pet::new(Who::Sonnet, 300.0, 77), Pet::new(Who::Ferris, 900.0, 4242)];
+    let mut app = App { sock: conn, demo: false, vt: vt100::Parser::new(server::nz(30), server::nz(100), 0), live: false, exited: None, state: State::default(), repo: Repo::default(), known: HashSet::new(), born: HashMap::new(),
+        diff: Default::default(), layout, max: None, focus: panel.unwrap_or(Kind::Claude), mode: Mode::Normal, sel: HashMap::new(), areas: vec![], handles: vec![], drag: None, nodes: vec![], pulses: vec![], seen: HashMap::new(),
+        touched: HashMap::new(), placed: vec![None; pets.len()], pets, show_pets: true, calm: std::env::var_os("CLAUDARIUM_REDUCED_MOTION").is_some(), kitty, cw: 10.0, ch: 20.0, now: 0.0, sprites: HashMap::new(), images: vec![], n: 0,
+        note: Default::default(), detached: panel.is_some(), quit: false, cwd: cwd.clone() };
+    let repo = git::watch(cwd);
+
+    let restore = || { let _ = write!(stdout(), "\x1b_Ga=d,d=A,q=2\x1b\\\x1b]110\x1b\\\x1b]111\x1b\\"); let _ = execute!(stdout(), PopKeyboardEnhancementFlags, DisableMouseCapture, DisableBracketedPaste, DisableFocusChange, terminal::LeaveAlternateScreen, cursor::Show); let _ = terminal::disable_raw_mode(); };
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |p| { restore(); hook(p) }));
+    terminal::enable_raw_mode()?;
+    execute!(stdout(), terminal::EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste, EnableFocusChange, PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES))?;
+    write!(stdout(), "\x1b]10;#f0e9db\x1b\\\x1b]11;#1b1916\x1b\\")?;
+    let mut t = Terminal::new(CrosstermBackend::new(stdout()))?;
+    let r = main_loop(&mut app, &mut t, &rx, &repo);
+    restore();
+    r
+}
+
+fn main_loop(app: &mut App, t: &mut Terminal<CrosstermBackend<std::io::Stdout>>, rx: &Receiver<ToClient>, repo: &Receiver<Repo>) -> Result<()> {
+    let (t0, mut last, mut fit) = (Instant::now(), Instant::now(), None);
+    while !app.quit {
+        app.now = t0.elapsed().as_secs_f32();
+        let mut busy = false;
+        for m in rx.try_iter() {
+            busy = true;
+            match m {
+                ToClient::Info { cols, rows, demo, .. } => { app.demo = demo; app.vt.screen_mut().set_size(server::nz(rows), server::nz(cols)) }
+                ToClient::Size(c, r) => app.vt.screen_mut().set_size(server::nz(r), server::nz(c)),
+                ToClient::Pty(b) => if let Ok(b) = B64.decode(b) { app.vt.process(&b) },
+                ToClient::Ev(e) => app.event(e), ToClient::Live => app.live = true, ToClient::Exit(c) => app.exited = Some(c),
+            }
+        }
+        for r in repo.try_iter() {
+            if !app.known.is_empty() { for c in &r.commits { if !app.known.contains(&c.hash) { app.born.insert(c.hash.clone(), app.now); } } }
+            app.known.extend(r.commits.iter().map(|c| c.hash.clone())); app.repo = r;
+        }
+        if let Ok(s) = terminal::window_size() { if s.width > 0 && s.columns > 0 { app.cw = s.width as f32 / s.columns as f32; app.ch = s.height as f32 / s.rows as f32 } }
+        let now = app.now; app.pulses.retain(|p| now - p.at < 5.5);
+        let dt = last.elapsed().as_secs_f32().min(0.2); last = Instant::now();
+        let (l, quiet) = (app.ledges(), app.state.active() == 0);
+        if !app.calm { for p in &mut app.pets { p.tick(dt, &l, quiet) } } else if let Some(l) = l.first() { for p in &mut app.pets { p.y = l.y; p.act = Act::Sit } }
+
+        let mut gfx = vec![];
+        write!(stdout(), "\x1b[?2026h")?;
+        t.draw(|f| { if let Some(p) = app.draw(f.buffer_mut(), &mut gfx) { f.set_cursor_position(p) } })?;
+        let mut o = stdout().lock();
+        o.write_all(b"\x1b7")?; o.write_all(&gfx)?; o.write_all(b"\x1b8\x1b[?2026l")?; o.flush()?;
+        drop(o);
+        let want = app.area(Kind::Claude).map(|r| (r.width, r.height));
+        if want != fit { app.fit_claude(); fit = want }
+
+        let lively = !app.calm && (busy || !app.pulses.is_empty() || app.drag.is_some() || (app.show_pets && !app.detached && app.pets.iter().any(Pet::moving)) || app.born.values().any(|b| now - b < 1.5) || app.seen.values().any(|b| now - b < 1.0));
+        let wait = if lively { 33 } else if app.calm { 200 } else if app.state.active() > 0 { 66 } else { 100 };
+        let until = Instant::now() + Duration::from_millis(wait);
+        while event::poll(until.saturating_duration_since(Instant::now()))? { app.input(event::read()?); if !event::poll(Duration::ZERO)? { break } }
+    }
+    Ok(())
+}

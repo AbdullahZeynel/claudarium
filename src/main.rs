@@ -1,3 +1,4 @@
+mod app;
 mod canvas;
 mod git;
 mod layout;
@@ -7,13 +8,15 @@ mod proto;
 mod server;
 mod term;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use proto::ToServer;
 use std::{io::Read, os::unix::{net::UnixStream, process::CommandExt}, path::PathBuf, process::{Command, Stdio}, time::Duration};
 
 const HELP: &str = "claudarium: a living terminal around the real Claude Code (unofficial)
 
   claudarium [DIR] [-- CLAUDE ARGS]   open DIR; joins its session if one is running
+  claudarium --layout NAME [DIR]      development, agents, git, brain, focus, ambient, overnight
+  claudarium --panel NAME [DIR]       one panel of the same session, e.g. for a second monitor
   claudarium status                   list running sessions
   claudarium stop [DIR]               end the session of DIR
 ";
@@ -34,6 +37,9 @@ fn forward(status: bool) {
 fn main() -> Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let extra = args.iter().position(|a| a == "--").map(|i| { let e = args.split_off(i + 1); args.pop(); e }).unwrap_or_default();
+    let mut opt = |name: &str| args.iter().position(|a| a == name).filter(|i| i + 1 < args.len()).map(|i| { args.remove(i); args.remove(i) });
+    let panel = opt("--panel").map(|p| layout::Kind::parse(&p).with_context(|| format!("no such panel: {p}"))).transpose()?;
+    let start = opt("--layout").map(|p| layout::preset(&p).with_context(|| format!("no such layout: {p}"))).transpose()?;
     let dir = |i: usize| -> Result<PathBuf> {
         let p = args.get(i).map_or(".", |s| s.as_str());
         std::fs::canonicalize(p).with_context(|| format!("no such directory: {p}"))
@@ -66,7 +72,7 @@ fn main() -> Result<()> {
                     std::thread::sleep(Duration::from_millis(50));
                 }
             }
-            bail!("window client is not built yet");
+            app::run(cwd, &sock, panel, start)?;
         }
     }
     Ok(())
