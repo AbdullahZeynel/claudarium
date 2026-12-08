@@ -4,6 +4,8 @@
 #   DEMO=1 scripts/shot.sh OUT.png SECONDS DIR                demo events, labelled as such
 #   KEYS="ctrl+space 2" types keys two seconds before the picture
 set -euo pipefail
+while [[ "${1:-}" =~ ^(DEMO|MANY|CPU|KEYS|FONT|PROFILE)= ]]; do export "$1"; shift; done   # settings may also come first as arguments
+case " $* " in *" --dangerously"*|*" --permission-mode"*|*" --allow-dangerously"*) echo "refused: no permission flags here"; exit 1 ;; esac
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; OUT="$(realpath -m "$1")"; SECS="$2"; shift 2
 B="$ROOT/target/${PROFILE:-debug}/claudarium"; T="$(mktemp -d)"; DIR="${*: -1}"
 cat > "$T/h.lua" <<L

@@ -21,7 +21,8 @@ RESET_BUFFER = 120           # seconds after the reported reset
 MAX_TRANSIENT, MAX_CRASH, MAX_UNKNOWN, MAX_RUNS = 6, 3, 2, 12
 ALLOWED = ["Read", "Edit", "Write", "Glob", "Grep", "Bash(cargo *)", "Bash(git status *)",
            "Bash(git diff *)", "Bash(git log *)", "Bash(git add *)", "Bash(git commit *)",
-           "Bash(ls *)", "Bash(scripts/shift.py checkpoint *)", "Bash(scripts/shot.sh *)"]
+           "Bash(ls *)", "Bash(scripts/shift.py checkpoint *)", "Bash(scripts/shot.sh *)",
+           "Bash(target/release/claudarium status)", "Bash(target/release/claudarium stop *)"]
 DENIED = ["Bash(git push *)", "Bash(sudo *)", "Bash(cargo publish *)", "Bash(cargo login *)"]
 PROMPT = ("You are continuing the unattended Claudarium build in this repository after an interruption. "
           "Read .claudarium-dev/checkpoint.json, docs/PROGRESS.md, docs/PLAN.md and docs/DECISIONS.md, check git status, "
