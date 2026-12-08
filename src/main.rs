@@ -1,5 +1,9 @@
+mod git;
+mod layout;
+mod model;
 mod proto;
 mod server;
+mod term;
 
 use anyhow::{Context, Result, bail};
 use proto::ToServer;
