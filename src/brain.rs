@@ -164,7 +164,9 @@ fn settle(b: &mut Brain, steps: usize) {
             let (dx, dy) = (b.nodes[e.b].x - b.nodes[e.a].x, b.nodes[e.b].y - b.nodes[e.a].y);
             let d = (dx * dx + dy * dy).sqrt().max(1.0);
             let (rest, k) = if e.link == Link::Contains { (46.0, 0.10) } else { (80.0, 0.025) };
-            let k = k * (d - rest) / d;
+            // Hubs pull softly, or a big project collapses into a ball.
+            let soft = if e.link == Link::Contains { 1.0 } else { 6.0 / (b.nodes[e.a].deg.max(b.nodes[e.b].deg) as f32).max(6.0) };
+            let k = k * soft * (d - rest) / d;
             f[e.a].0 += dx * k; f[e.a].1 += dy * k; f[e.b].0 -= dx * k; f[e.b].1 -= dy * k;
         }
         for (i, node) in b.nodes.iter_mut().enumerate() {

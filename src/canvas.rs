@@ -20,15 +20,16 @@ pub const LANES: [Rgb; 6] = [CLAY, SKY, SAGE, GOLD, PLUM, SAND];
 pub fn cell(c: Rgb) -> Cell { Cell::Rgb(c[0], c[1], c[2]) }
 pub fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb { std::array::from_fn(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t) as u8) }
 
-pub struct Canvas { pub pm: Pixmap, t: Transform }
+pub struct Canvas { pub pm: Pixmap, t: Transform, /// False in braille mode, which needs thicker lines and cannot show pixel art.
+    fine: bool }
 /// Pre-drawn halos by size and colour; redrawing them every frame was the main CPU cost.
 pub type Halos = std::collections::HashMap<(u32, u32, Rgb), Pixmap>;
 
 impl Canvas {
     pub fn new(area: Rect, cw: f32, ch: f32, kitty: bool) -> Option<Canvas> {
         let (w, h) = (area.width as f32 * cw, area.height as f32 * ch);
-        let (pw, ph) = if kitty { (w as u32, h as u32) } else { (area.width as u32, area.height as u32 * 2) };
-        Some(Canvas { pm: Pixmap::new(pw, ph)?, t: Transform::from_scale(pw as f32 / w, ph as f32 / h) })
+        let (pw, ph) = if kitty { (w as u32, h as u32) } else { (area.width as u32 * 2, area.height as u32 * 4) };
+        Some(Canvas { pm: Pixmap::new(pw, ph)?, t: Transform::from_scale(pw as f32 / w, ph as f32 / h), fine: kitty })
     }
     fn paint(c: Rgb, a: f32) -> Paint<'static> {
         let mut p = Paint::default();
@@ -36,6 +37,7 @@ impl Canvas {
         p
     }
     pub fn curve(&mut self, p: [(f32, f32); 4], width: f32, c: Rgb, a: f32) {
+        let (width, a) = if self.fine { (width, a) } else if a < 0.15 { return } else { (width.max(5.0), a.max(0.7)) };
         let mut b = PathBuilder::new();
         b.move_to(p[0].0, p[0].1);
         b.cubic_to(p[1].0, p[1].1, p[2].0, p[2].1, p[3].0, p[3].1);
@@ -43,6 +45,7 @@ impl Canvas {
     }
     pub fn line(&mut self, a: (f32, f32), b: (f32, f32), width: f32, c: Rgb, al: f32) { self.curve([a, a, b, b], width, c, al) }
     pub fn dot(&mut self, x: f32, y: f32, r: f32, c: Rgb, a: f32) {
+        let r = if self.fine { r } else { r.max(5.0) };
         if let Some(p) = PathBuilder::from_circle(x, y, r) { self.pm.fill_path(&p, &Self::paint(c, a), FillRule::Winding, self.t, None) }
     }
     pub fn ring(&mut self, x: f32, y: f32, r: f32, width: f32, c: Rgb, a: f32) {
@@ -62,15 +65,16 @@ impl Canvas {
         b.line_to(x + r, y + h); b.quad_to(x, y + h, x, y + h - r); b.line_to(x, y + r); b.quad_to(x, y, x + r, y); b.close();
         let Some(p) = b.finish() else { return };
         self.pm.fill_path(&p, &Self::paint(fill.0, fill.1), FillRule::Winding, self.t, None);
-        self.pm.stroke_path(&p, &Self::paint(edge.0, edge.1), &Stroke { width: 1.6, ..Stroke::default() }, self.t, None);
+        self.pm.stroke_path(&p, &Self::paint(edge.0, edge.1), &Stroke { width: if self.fine { 1.6 } else { 5.0 }, ..Stroke::default() }, self.t, None);
     }
     /// Soft light around a card: many thin outlines, so there is no visible banding or hard circle.
     pub fn halo(&mut self, cache: &mut Halos, x: f32, y: f32, w: f32, h: f32, c: Rgb, a: f32) {
+        if !self.fine { return }
         const M: f32 = 24.0;
         let key = (w as u32, h as u32, c);
         if !cache.contains_key(&key) {
             let Some(pm) = Pixmap::new((w + 2.0 * M) as u32, (h + 2.0 * M) as u32) else { return };
-            let mut cv = Canvas { pm, t: Transform::identity() };
+            let mut cv = Canvas { pm, t: Transform::identity(), fine: true };
             for i in 1..15 { let d = i as f32 * 1.5; let f = 1.0 - i as f32 / 15.0; cv.card(M - d, M - d, w + 2.0 * d, h + 2.0 * d, 9.0 + d, (c, 0.0), (c, 0.20 * f * f)) }
             if cache.len() > 64 { cache.clear() }
             cache.insert(key, cv.pm);
@@ -78,6 +82,7 @@ impl Canvas {
         if let Some(pm) = cache.get(&key) { self.pm.draw_pixmap(0, 0, pm.as_ref(), &PixmapPaint { opacity: a.clamp(0.0, 1.0), ..Default::default() }, self.t.pre_translate(x - M, y - M), None) }
     }
     pub fn sprite(&mut self, g: &crate::mascot::Grid, x: f32, y: f32, s: f32, a: f32) {
+        if !self.fine { return }
         for (i, c) in g.px.iter().enumerate() { if let Some(c) = c {
             if let Some(r) = tiny_skia::Rect::from_xywh(x + (i % g.w) as f32 * s, y + (i / g.w) as f32 * s, s, s) {
                 let mut p = Self::paint(*c, a); p.anti_alias = false;
@@ -85,14 +90,21 @@ impl Canvas {
             }
         } }
     }
-    /// Without kitty graphics: paint into blank cells only, so text always wins.
+    /// Without kitty graphics: 2x4 dots per cell in braille, solid areas as background. Only blank cells are used, so text always wins.
     pub fn to_cells(&self, area: Rect, buf: &mut Buffer) {
+        const DOT: [[u32; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
         for y in 0..area.height { for x in 0..area.width {
             let c = &mut buf[(area.x + x, area.y + y)];
             if c.symbol() != " " { continue }
-            let px = |dy: u32| self.pm.pixel(x as u32, y as u32 * 2 + dy).map_or(BG, |p| std::array::from_fn(|i| ([p.red(), p.green(), p.blue()][i] as f32 + BG[i] as f32 * (1.0 - p.alpha() as f32 / 255.0)) as u8));
-            let (t, b) = (px(0), px(1));
-            if t != BG || b != BG { c.set_symbol("▀").set_fg(cell(t)).set_bg(cell(b)); }
+            let (mut mask, mut lit, mut dim, mut n) = (0, [0u32; 3], [0u32; 3], 0);
+            for (j, row) in DOT.iter().enumerate() { for (i, bit) in row.iter().enumerate() {
+                let Some(p) = self.pm.pixel(x as u32 * 2 + i as u32, y as u32 * 4 + j as u32) else { continue };
+                let v: [u32; 3] = std::array::from_fn(|k| [p.red(), p.green(), p.blue()][k] as u32 + BG[k] as u32 * (255 - p.alpha() as u32) / 255);
+                if v.iter().zip(BG).map(|(v, b)| v.abs_diff(b as u32)).sum::<u32>() > 70 { mask |= bit; n += 1; for k in 0..3 { lit[k] += v[k] } } else { for k in 0..3 { dim[k] += v[k] } }
+            } }
+            let avg = |s: [u32; 3], n: u32| cell(s.map(|v| (v / n.max(1)).min(255) as u8));
+            if n == 8 { c.set_bg(avg(lit, 8)); }
+            else if n > 0 { c.set_char(char::from_u32(0x2800 + mask).unwrap_or(' ')).set_fg(avg(lit, n)); }
         } }
     }
 }

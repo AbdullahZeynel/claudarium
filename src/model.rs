@@ -3,15 +3,15 @@ use crate::proto::Ev;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum St { Idle, Running, Waiting, Done, Failed, Cancelled, Unknown }
+pub enum St { Idle, Running, Waiting, Done, Failed, Unknown }
 
 impl St {
     pub fn label(self) -> &'static str {
         match self { St::Idle => "idle", St::Running => "running", St::Waiting => "needs you", St::Done => "done",
-            St::Failed => "failed", St::Cancelled => "cancelled", St::Unknown => "unknown" }
+            St::Failed => "failed", St::Unknown => "unknown" }
     }
     pub fn glyph(self) -> &'static str {
-        match self { St::Idle => "○", St::Running => "●", St::Waiting => "◆", St::Done => "✓", St::Failed => "✗", St::Cancelled => "⊘", St::Unknown => "?" }
+        match self { St::Idle => "○", St::Running => "●", St::Waiting => "◆", St::Done => "✓", St::Failed => "✗", St::Unknown => "?" }
     }
 }
 
@@ -144,6 +144,7 @@ impl State {
     }
 
     pub fn active(&self) -> usize { self.agents.iter().filter(|a| matches!(a.st, St::Running | St::Waiting)).count() }
+    #[cfg(test)]
     pub fn depth(&self, a: &Agent) -> usize {
         let (mut d, mut cur) = (0, a);
         while let Some(p) = cur.parent.as_ref().and_then(|p| self.agents.iter().find(|x| x.id == *p)) {
