@@ -54,7 +54,7 @@ fn main() -> Result<()> {
         Some("status") => {
             for e in std::fs::read_dir(server::run_dir()?)?.flatten() {
                 let up = UnixStream::connect(e.path()).is_ok();
-                println!("{:8} {}", if up { "running" } else { "stale" }, e.file_name().to_string_lossy().trim_end_matches(".sock"));
+                if up { println!("running  {}", e.file_name().to_string_lossy().trim_end_matches(".sock")) } else { let _ = std::fs::remove_file(e.path()); } // left by a killed session
             }
         }
         Some("stop") => {

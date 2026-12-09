@@ -202,7 +202,7 @@ mod tests {
         let has = |a: &str, c: &str, l: Link| b.edges.iter().any(|e| e.a == id(a) && e.b == id(c) && e.link == l && !e.proof.is_empty());
         assert!(has("src/main.rs", "src/app.rs", Link::Import));
         assert!(has("src/app.rs", "src/canvas.rs", Link::Import));
-        assert!(has("README.md", "docs/PROGRESS.md", Link::Mention));
+        assert!(has("README.md", "docs/REPORT.md", Link::Mention));
         assert!(b.nodes.iter().all(|n| n.x.is_finite() && !n.path.starts_with("target")));
     }
     #[test]
