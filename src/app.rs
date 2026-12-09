@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use base64::{Engine, prelude::BASE64_STANDARD as B64};
 use crossterm::{cursor, event::{self, *}, execute, terminal};
 use ratatui::{Terminal, backend::CrosstermBackend, buffer::Buffer, layout::{Position, Rect}, style::{Modifier, Style}, text::{Line, Span}, widgets::{Block, BorderType, Clear, Paragraph, Widget, Wrap}};
-use std::{collections::{HashMap, HashSet}, io::{BufRead, BufReader, Write, stdout}, os::unix::net::UnixStream, path::{Path, PathBuf}, process::{Command, Stdio}, sync::mpsc::{Receiver, channel}, thread, time::{Duration, Instant}};
+use std::{collections::{HashMap, HashSet}, io::{BufRead, BufReader, Write, stdout}, os::unix::net::UnixStream, path::{Path, PathBuf}, process::{Command, Stdio}, sync::mpsc::{Receiver, TryRecvError, channel}, thread, time::{Duration, Instant}};
 
 const MENU: [(&str, &str); 23] = [("Tab", "next panel"), ("c", "focus Claude"), ("1-7", "layouts: development, agents, git, brain, focus, ambient, overnight"), ("z", "maximize / restore"),
     ("x", "hide panel"), ("a", "add a panel beside this one"), ("A", "add a panel below this one"), ("w", "swap with next panel"), ("← →", "narrower / wider"), ("↑ ↓", "shorter / taller"),
@@ -37,16 +37,25 @@ impl Picker {
     }
 }
 
+/// Text Claude copies (OSC 52). Only the focused window passes it on, and only as a write; clipboard reads are not answered.
+#[derive(Default)]
+struct Copy(Vec<u8>);
+impl vt100::Callbacks for Copy {
+    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, ty: &[u8], data: &[u8]) {
+        if data != b"?" && data.iter().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(b)) && ty.iter().all(u8::is_ascii_alphanumeric) { self.0 = [b"\x1b]52;", ty, b";", data, b"\x1b\\"].concat() }
+    }
+}
+
 struct Pulse { agent: String, down: bool, at: f32 }
 
 pub struct App {
-    sock: UnixStream, cwd: PathBuf, demo: bool, vt: vt100::Parser, live: bool, exited: Option<Option<u32>>,
+    sock: UnixStream, cwd: PathBuf, demo: bool, vt: vt100::Parser<Copy>, live: bool, exited: Option<Option<u32>>,
     state: State, repo: Repo, known: HashSet<String>, born: HashMap<String, f32>, diff: (String, Vec<String>),
     layout: Node, max: Option<Kind>, focus: Kind, mode: Mode, sel: HashMap<&'static str, usize>,
     areas: Vec<(Kind, Rect)>, handles: Vec<Handle>, drag: Option<Handle>, nodes: Vec<(Rect, usize)>,
     pulses: Vec<Pulse>, seen: HashMap<String, f32>, touched: HashMap<String, (f32, bool)>,
     pets: Vec<Pet>, show_pets: bool, calm: bool, kitty: bool, cw: f32, ch: f32, now: f32,
-    sprites: HashMap<(Who, Pose), u32>, placed: Vec<Option<u32>>, images: Vec<u32>, frames: HashMap<u32, (Rect, Vec<u8>)>, halos: Halos, n: u64, picker: Option<Picker>, brain: Brain, brain_was: Option<String>, pos: Vec<(f32, f32)>, view: (f32, f32, f32), layer: usize, hits: Vec<(Rect, usize)>, grab: Option<(u16, u16)>, exts: Vec<ext::Item>, notify: bool, seen_focus: bool,
+    sprites: HashMap<(Who, Pose), u32>, images: Vec<u32>, frames: HashMap<u32, (Rect, Vec<u8>)>, halos: Halos, n: u64, picker: Option<Picker>, brain: Brain, brain_was: Option<String>, pos: Vec<(f32, f32)>, view: (f32, f32, f32), layer: usize, hits: Vec<(Rect, usize)>, grab: Option<(u16, u16)>, exts: Vec<ext::Item>, notify: bool, seen_focus: bool,
     note: (String, f32), detached: bool, quit: bool,
 }
 
@@ -104,7 +113,7 @@ impl App {
         let body = Rect::new(0, 3, size.width, size.height.saturating_sub(4));
         self.areas.clear(); self.handles.clear();
         match self.max { Some(k) => self.areas.push((k, body)), None => self.layout.place(body, &mut vec![], &mut self.areas, &mut self.handles) }
-        if !self.areas.iter().any(|a| a.0 == self.focus) { if let Some(a) = self.areas.first() { self.focus = a.0 } }
+        if !self.areas.iter().any(|a| a.0 == self.focus) && let Some(a) = self.areas.first() { self.focus = a.0 }
     }
     /// The window that shows Claude decides its size.
     fn fit_claude(&mut self) { if let Some(r) = self.area(Kind::Claude) { self.send(ToServer::Resize(r.width, r.height)) } }
@@ -199,7 +208,7 @@ impl App {
                     Mode::Normal => {}
                 }
                 if leader { self.mode = Mode::Menu }
-                else if self.focus == Kind::Claude { let b = term::key(k, self.vt.screen().application_cursor()); self.send(ToServer::Input(B64.encode(b))) }
+                else if self.focus == Kind::Claude { self.vt.screen_mut().set_scrollback(0); let b = term::key(k, self.vt.screen().application_cursor()); self.send(ToServer::Input(B64.encode(b))) }
                 else if self.focus == Kind::Brain && self.brain_input(k.code) {}
                 else if self.focus == Kind::Extensions && matches!(k.code, KeyCode::Enter | KeyCode::Char('n')) {
                     if k.code == KeyCode::Char('n') { return self.open_picker(Use::Skill) }
@@ -221,7 +230,7 @@ impl App {
             Event::Mouse(m) => self.mouse(m),
             Event::FocusGained => { self.seen_focus = true; self.fit_claude() }
             Event::FocusLost => self.seen_focus = false,
-            Event::Resize(..) => { self.frames.clear(); self.placed.fill(None) } // the resize clears the screen, images included
+            Event::Resize(..) => { self.frames.clear(); for p in &mut self.pets { p.shown = None } } // the resize clears the screen, images included
             _ => {}
         }
     }
@@ -246,11 +255,17 @@ impl App {
             if let Some(h) = self.handles.iter().find(|h| h.at.contains(at)) { return self.drag = Some(h.clone()) }
             if let Some(a) = self.areas.iter().find(|a| a.1.contains(at)) { self.focus = a.0 }
             if let Some(n) = self.nodes.iter().find(|n| n.0.contains(at)) { self.sel.insert(Kind::Network.title(), n.1); }
-            if let (Kind::Git, Some(r)) = (self.focus, self.area(Kind::Git)) { if r.contains(at) { let i = (m.row - r.y) as usize + self.git_top(r) ; if i > 0 { self.sel.insert(Kind::Git.title(), (i - 1).min(self.repo.commits.len().saturating_sub(1))); self.load_diff() } } }
+            if let (Kind::Git, Some(r)) = (self.focus, self.area(Kind::Git)) && r.contains(at) { let i = (m.row - r.y) as usize + self.git_top(r) ; if i > 0 { self.sel.insert(Kind::Git.title(), (i - 1).min(self.repo.commits.len().saturating_sub(1))); self.load_diff() } }
         }
         let Some(k) = self.areas.iter().find(|a| a.1.contains(at)).map(|a| a.0) else { return };
         if k == Kind::Claude {
-            if let Some(r) = self.area(k).filter(|r| r.contains(at)) { if let Some(b) = term::mouse(m, m.column - r.x, m.row - r.y, self.vt.screen()) { self.send(ToServer::Input(B64.encode(b))) } }
+            if let Some(r) = self.area(k).filter(|r| r.contains(at)) {
+                if let Some(b) = term::mouse(m, m.column - r.x, m.row - r.y, self.vt.screen()) { self.send(ToServer::Input(B64.encode(b))) }
+                else if self.vt.screen().mouse_protocol_mode() == vt100::MouseProtocolMode::None { // inline mode: our own scrollback
+                    let n = self.vt.screen().scrollback();
+                    match m.kind { MouseEventKind::ScrollUp => self.vt.screen_mut().set_scrollback(n + 3), MouseEventKind::ScrollDown => self.vt.screen_mut().set_scrollback(n.saturating_sub(3)), _ => {} }
+                }
+            }
         } else if matches!(m.kind, MouseEventKind::ScrollDown | MouseEventKind::ScrollUp) { self.focus = k; for _ in 0..3 { self.pick(m.kind == MouseEventKind::ScrollDown) } }
     }
     fn git_top(&self, r: Rect) -> usize { (self.sel(Kind::Git) + 3).saturating_sub(r.height as usize) }
@@ -494,7 +509,7 @@ impl App {
             let b = Rect::new(cx + 2, cy, name.chars().count() as u16, 1);
             let room = Rect::new(b.x.saturating_sub(1), b.y, b.width + 2, 1);
             if b.right() > r.right() || taken.iter().any(|t| t.intersects(room)) { continue }
-            buf.set_string(b.x, b.y, &name, Style::new().fg(cell(if i == sel { CREAM } else if near.contains(&i) && self.focus == Kind::Brain { CREAM } else { SAND })));
+            buf.set_string(b.x, b.y, &name, Style::new().fg(cell(if i == sel || (near.contains(&i) && self.focus == Kind::Brain) { CREAM } else { SAND })));
             taken.push(room); left -= 1;
         }
         let hid = if self.brain.hidden > 0 { format!(" · {} more files not drawn", self.brain.hidden) } else { String::new() };
@@ -579,7 +594,7 @@ impl App {
             Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(cell(if on { CLAY } else { LINE }))).title(Span::styled(title, Style::new().fg(cell(if on { CREAM } else { SAND })))).render(r, buf);
             let inner = Rect::new(r.x + 1, r.y + 1, r.width - 2, r.height - 2);
             match k {
-                Kind::Claude => { term::draw(self.vt.screen(), inner, buf); let (y, x) = self.vt.screen().cursor_position(); if on && !overlay && !self.vt.screen().hide_cursor() && x < inner.width && y < inner.height { cur = Some(Position::new(inner.x + x, inner.y + y)) } }
+                Kind::Claude => { term::draw(self.vt.screen(), inner, buf); let (y, x) = self.vt.screen().cursor_position(); if on && !overlay && self.vt.screen().scrollback() == 0 && !self.vt.screen().hide_cursor() && x < inner.width && y < inner.height { cur = Some(Position::new(inner.x + x, inner.y + y)) } }
                 Kind::Network | Kind::Git | Kind::Brain => if let Some(mut cv) = Canvas::new(inner, self.cw, self.ch, self.kitty) {
                     if k == Kind::Git { self.graph(inner, buf, &mut cv) } else if k == Kind::Brain {
                         let key = self.brain_key();
@@ -603,7 +618,7 @@ impl App {
         self.images = used;
         if self.diff.0.is_empty() && self.repo.is_repo && self.areas.iter().any(|a| a.0 == Kind::Diff) { self.load_diff() }
         self.footer(buf, size);
-        self.pets_out(buf, gfx);
+        self.pets_out(gfx);
         if overlay { self.menu(buf, size) }
         cur
     }
@@ -629,14 +644,14 @@ impl App {
     }
 
     /// Residents walk along panel tops, never on a ledge whose space above belongs to Claude's terminal.
-    fn pets_out(&mut self, buf: &mut Buffer, gfx: &mut Vec<u8>) {
+    fn pets_out(&mut self, gfx: &mut Vec<u8>) {
         let half = mascot::W as f32 * mascot::SCALE / 2.0;
         let hide = !self.show_pets || self.detached;
         for i in 0..self.pets.len() {
             let (who, pose, x, y) = { let p = &self.pets[i]; (p.who, p.pose(), p.x, p.y) };
-            let old = self.placed[i];
+            let (old, pid) = (self.pets[i].shown, self.pets[i].id);
             if hide || y < 0.0 || !self.kitty {
-                if let Some(id) = old { let _ = write!(gfx, "\x1b_Ga=d,d=i,q=2,i={id},p={}\x1b\\", i + 1); self.placed[i] = None }
+                if let Some(id) = old { let _ = write!(gfx, "\x1b_Ga=d,d=i,q=2,i={id},p={}\x1b\\", pid); self.pets[i].shown = None }
                 continue;
             }
             let next = 1000 + self.sprites.len() as u32;
@@ -647,9 +662,9 @@ impl App {
             }
             let (l, t) = ((x - half).max(0.0), (y - self.pets[i].lift() - mascot::H as f32 * mascot::SCALE + 2.0).max(0.0));
             let (cx, cy) = ((l / self.cw) as u32, (t / self.ch) as u32);
-            if let Some(o) = old.filter(|o| *o != id) { let _ = write!(gfx, "\x1b_Ga=d,d=i,q=2,i={o},p={}\x1b\\", i + 1); }
-            let _ = write!(gfx, "\x1b[{};{}H\x1b_Ga=p,q=2,i={id},p={},C=1,z=-1073741826,X={},Y={}\x1b\\", cy + 1, cx + 1, i + 1, (l - cx as f32 * self.cw) as u32, (t - cy as f32 * self.ch) as u32);
-            self.placed[i] = Some(id);
+            if let Some(o) = old.filter(|o| *o != id) { let _ = write!(gfx, "\x1b_Ga=d,d=i,q=2,i={o},p={}\x1b\\", pid); }
+            let _ = write!(gfx, "\x1b[{};{}H\x1b_Ga=p,q=2,i={id},p={},C=1,z=-1073741826,X={},Y={}\x1b\\", cy + 1, cx + 1, pid, (l - cx as f32 * self.cw) as u32, (t - cy as f32 * self.ch) as u32);
+            self.pets[i].shown = Some(id);
         }
     }
     fn ledges(&self) -> Vec<Ledge> {
@@ -666,7 +681,7 @@ fn connect(sock: &Path) -> Result<(UnixStream, Receiver<ToClient>)> {
     server::send(&mut s, &ToServer::Watch)?;
     let (tx, rx) = channel();
     let r = BufReader::new(s.try_clone()?);
-    thread::spawn(move || for l in r.lines() { let Ok(l) = l else { return }; if let Ok(m) = serde_json::from_str(&l) { if tx.send(m).is_err() { return } } });
+    thread::spawn(move || for l in r.lines() { let Ok(l) = l else { return }; if let Ok(m) = serde_json::from_str(&l) && tx.send(m).is_err() { return } });
     Ok((s, rx))
 }
 
@@ -676,9 +691,9 @@ pub fn run(cwd: PathBuf, sock: &Path, panel: Option<Kind>, start: Option<Node>) 
     let saved = config().ok().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok());
     let layout = panel.map(Node::Panel).or(start).or(saved).or_else(|| layout::preset("development")).unwrap_or(Node::Panel(Kind::Claude));
     let pets = vec![Pet::new(Who::Sonnet, 300.0, 77), Pet::new(Who::Ferris, 1150.0, 4242)];
-    let mut app = App { sock: conn, demo: false, vt: vt100::Parser::new(server::nz(30), server::nz(100), 0), live: false, exited: None, state: State::default(), repo: Repo::default(), known: HashSet::new(), born: HashMap::new(),
+    let mut app = App { sock: conn, demo: false, vt: vt100::Parser::new_with_callbacks(server::nz(30), server::nz(100), 5000, Copy::default()), live: false, exited: None, state: State::default(), repo: Repo::default(), known: HashSet::new(), born: HashMap::new(),
         diff: Default::default(), layout, max: None, focus: panel.unwrap_or(Kind::Claude), mode: Mode::Normal, sel: HashMap::new(), areas: vec![], handles: vec![], drag: None, nodes: vec![], pulses: vec![], seen: HashMap::new(),
-        touched: HashMap::new(), placed: vec![None; pets.len()], pets, show_pets: true, calm: std::env::var_os("CLAUDARIUM_REDUCED_MOTION").is_some(), kitty, cw: 10.0, ch: 20.0, now: 0.0, sprites: HashMap::new(), images: vec![], frames: HashMap::new(), halos: HashMap::new(), n: 0,
+        touched: HashMap::new(), pets, show_pets: true, calm: std::env::var_os("CLAUDARIUM_REDUCED_MOTION").is_some(), kitty, cw: 10.0, ch: 20.0, now: 0.0, sprites: HashMap::new(), images: vec![], frames: HashMap::new(), halos: HashMap::new(), n: 0,
         picker: None, brain: Brain::default(), brain_was: None, pos: vec![], view: (0.0, 0.0, 1.0), layer: 0, hits: vec![], grab: None, exts: ext::discover(&std::env::home_dir().unwrap_or_default(), &cwd), notify: true, seen_focus: true,
         note: Default::default(), detached: panel.is_some(), quit: false, cwd: cwd.clone() };
     sweep();
@@ -704,17 +719,23 @@ fn main_loop(app: &mut App, t: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     while !app.quit {
         app.now = t0.elapsed().as_secs_f32();
         let mut busy = false;
-        for m in rx.try_iter() {
+        loop {
+            let m = match rx.try_recv() { Ok(m) => m, Err(TryRecvError::Empty) => break, Err(TryRecvError::Disconnected) => { if app.exited.is_none() { app.exited = Some(None) } break } };
             busy = true;
             match m {
                 ToClient::Info { cols, rows, demo, .. } => { app.demo = demo; app.vt.screen_mut().set_size(server::nz(rows), server::nz(cols)) }
                 ToClient::Size(c, r) => app.vt.screen_mut().set_size(server::nz(r), server::nz(c)),
-                ToClient::Pty(b) => if let Ok(b) = B64.decode(b) { app.vt.process(&b) },
+                ToClient::Pty(b) => if let Ok(b) = B64.decode(b) {
+                    app.vt.process(&b);
+                    let c = std::mem::take(&mut app.vt.callbacks_mut().0);
+                    if app.live && app.seen_focus && !c.is_empty() { stdout().write_all(&c)? }
+                },
                 ToClient::Ev(e) => app.event(e), ToClient::Live => app.live = true, ToClient::Exit(c) => app.exited = Some(c),
             }
         }
         for r in repo.try_iter() {
-            if !app.known.is_empty() { for c in &r.commits { if !app.known.contains(&c.hash) { app.born.insert(c.hash.clone(), app.now); } } }
+            if !app.known.is_empty() { for c in &r.commits { if !app.known.contains(&c.hash) { app.born.insert(c.hash.clone(), app.now); } }
+                if app.born.values().any(|b| *b == app.now) && let Some(f) = app.pets.iter_mut().find(|p| p.who == Who::Ferris) { f.set(Act::Cheer, 3.0) } }
             app.known.extend(r.commits.iter().map(|c| c.hash.clone())); app.repo = r;
         }
         for b in graph.try_iter() {
@@ -728,10 +749,15 @@ fn main_loop(app: &mut App, t: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
         let mut gliding = false;
         for (p, n) in app.pos.iter_mut().zip(&app.brain.nodes) { let d = (n.x - p.0, n.y - p.1); if d.0.abs() + d.1.abs() > 0.4 { p.0 += d.0 * k; p.1 += d.1 * k; gliding = true } else { *p = (n.x, n.y) } }
         let gliding = gliding && app.area(Kind::Brain).is_some();
-        if let Ok(s) = terminal::window_size() { if s.width > 0 && s.columns > 0 { app.cw = s.width as f32 / s.columns as f32; app.ch = s.height as f32 / s.rows as f32 } }
+        if let Ok(s) = terminal::window_size() && s.width > 0 && s.columns > 0 { app.cw = s.width as f32 / s.columns as f32; app.ch = s.height as f32 / s.rows as f32 }
         let now = app.now; app.pulses.retain(|p| now - p.at < 5.5);
         let dt = last.elapsed().as_secs_f32().min(0.2); last = Instant::now();
         let (l, quiet) = (app.ledges(), app.state.active() == 0);
+        if !app.calm {
+            mascot::guests(&mut app.pets, &app.state.agents);
+            for p in app.pets.iter().filter(|p| p.home()) { if let Some(id) = p.shown { let _ = write!(stdout(), "\x1b_Ga=d,d=i,q=2,i={id},p={}\x1b\\", p.id); } }
+            app.pets.retain(|p| !p.home());
+        }
         if !app.calm { for p in &mut app.pets { p.tick(dt, &l, quiet) } mascot::meet(&mut app.pets) } else if let Some(l) = l.first() { for p in &mut app.pets { p.y = l.y; p.plat = 0; p.act = Act::Sit } }
 
         let mut gfx = vec![];

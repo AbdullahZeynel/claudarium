@@ -1,0 +1,49 @@
+"""End to end: a daemon running a stand-in program, with real windows in pseudo-terminals."""
+import fcntl, os, pty, re, select, struct, subprocess, tempfile, termios, time, unittest
+from pathlib import Path
+BIN = os.environ.get("CLAUDARIUM_BIN", str(Path(__file__).parent.parent / "target/release/claudarium"))
+CHILD = r"""printf 'READY\033[?2004h\n'; while IFS= read -r l; do case "$l" in *size*) stty size;; *copy*) printf '\033]52;c;aGVsbG8=\007COPIED\n';; *ask*) printf '\033]52;c;?\007ASKED\n';; *) printf 'GOT[%s]\n' "$l" | cat -v;; esac; done"""
+
+class Window:
+    def __init__(self, d, env, *args, size=(40, 140)):
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            time.sleep(0.2); os.execve(BIN, [BIN, *args, d], env)
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", *size, 0, 0)); self.out = b""
+    def read(self, secs):
+        end = time.time() + secs
+        while time.time() < end:
+            if select.select([self.fd], [], [], 0.1)[0]:
+                try: self.out += os.read(self.fd, 65536)
+                except OSError: break
+        return self.out
+    def until(self, text, secs=6):
+        """Text as drawn. Spaces are ignored, because unchanged blanks are skipped with cursor moves."""
+        end = time.time() + secs
+        while time.time() < end:
+            if text.replace(" ", "") in re.sub(rb"\x1b\[[0-9;?<>=]*[A-Za-z]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b_[^\x1b]*\x1b\\", b"", self.read(0.2)).decode(errors="replace").replace(" ", ""): return True
+        return False
+    def send(self, b): self.out = b""; os.write(self.fd, b)
+    def wait(self): self.read(1.5); return os.waitpid(self.pid, 0)[1]
+
+class T(unittest.TestCase):
+    def setUp(self):
+        self.t = tempfile.TemporaryDirectory(); t = self.t.name; self.d = t + "/p"; os.mkdir(self.d); os.mkdir(t + "/run", 0o700)
+        self.env = {"PATH": os.environ["PATH"], "HOME": t, "TERM": "xterm-256color", "XDG_RUNTIME_DIR": t + "/run", "XDG_STATE_HOME": t + "/state"}
+        self.srv = subprocess.Popen([BIN, "serve-program", self.d, "--", "sh", "-c", CHILD], env=self.env); time.sleep(0.5)
+    def tearDown(self): self.srv.kill(); self.srv.wait(); self.t.cleanup()
+    def test_two_windows_share_one_session(self):
+        a = Window(self.d, self.env); self.assertTrue(a.until("READY")); self.assertIn("DEMO DATA", a.out.decode(errors="replace"))
+        a.send("merhaba ğüş\r".encode()); self.assertTrue(a.until("GOT[merhaba"))
+        b = Window(self.d, self.env, "--panel", "claude"); self.assertTrue(b.until("GOT[merhaba"), "late window gets the current screen")
+        a.send(b"from a\r"); self.assertTrue(b.until("GOT[from"), "and later output")
+        b.send(b"size\r"); self.assertTrue(b.until("34 138"), "Claude's size follows the window that shows it")
+        a.send(b"\x00q"); self.assertEqual(a.wait(), 0); self.assertIn(b"\x1b[?1049l", a.out); self.assertIsNone(self.srv.poll(), "closing a window keeps the session")
+        b.send(b"\x00Q"); self.assertEqual(b.wait(), 0); self.assertEqual(self.srv.wait(5), 0, "Q ends it"); self.assertEqual(os.listdir(self.t.name + "/run/claudarium"), [])
+    def test_paste_and_clipboard(self):
+        a = Window(self.d, self.env); self.assertTrue(a.until("READY"))
+        a.send(b"\x1b[200~pasted\x1b[201~\r"); self.assertTrue(a.until("[200~pasted"), "bracketed paste passes through")
+        a.send(b"copy\r"); self.assertTrue(a.until("COPIED")); self.assertIn(b"\x1b]52;c;aGVsbG8=", a.out)
+        a.send(b"ask\r"); self.assertTrue(a.until("ASKED")); self.assertNotIn(b"]52;c;?", a.out, "clipboard reads are not forwarded")
+        self.srv.kill(); self.srv.wait(); self.assertTrue(a.until("Claude has exited")); a.send(b"\x00q"); self.assertEqual(a.wait(), 0)
+if __name__ == "__main__": unittest.main()

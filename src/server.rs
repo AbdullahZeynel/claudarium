@@ -18,6 +18,9 @@ const HOOKS: [&str; 18] = ["SessionStart", "SessionEnd", "UserPromptSubmit", "Pr
     "PermissionRequest", "PermissionDenied", "SubagentStart", "SubagentStop", "Stop", "StopFailure", "Notification",
     "PreCompact", "PostCompact", "TaskCreated", "TaskCompleted", "CwdChanged"];
 
+/// Event logs kept per project.
+const KEEP_LOGS: usize = 20;
+
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
@@ -226,6 +229,9 @@ pub fn serve(cwd: &Path, program: Option<Vec<String>>, claude_args: Vec<String>)
 
     let dir = state_dir()?.join(project_id(cwd));
     private_dir(&dir)?;
+    let mut old: Vec<PathBuf> = fs::read_dir(&dir)?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "jsonl")).collect();
+    old.sort();
+    for p in old.iter().rev().skip(KEEP_LOGS - 1) { let _ = fs::remove_file(p); }
     let log = fs::OpenOptions::new().create(true).append(true).mode(0o600).open(dir.join(format!("events-{}.jsonl", now_ms() / 1000)))?;
     let exe = std::env::current_exe()?.to_string_lossy().into_owned();
     let (cols, rows) = (100, 30);

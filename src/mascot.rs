@@ -40,7 +40,7 @@ pub fn draw(who: Who, p: &Pose) -> Grid {
             let cy = y - 3 + dy;
             g.rect(x, cy, 4, 4, c);
             for k in 0..2 { if cy + k >= 0 { let i = (cy + k) as usize * W + (x + notch - (k * (notch * 2 - 3))) as usize; g.px[i] = None } }
-            g.rect(if x == 0 { 2 } else { 21 }, cy + 4, 1, (y + 3 - cy - 4).max(1), dark);
+            g.rect(if x == 0 { 2 } else { 21 }, cy + 4, 1, (y - cy).max(1), dark); g.rect(if x == 0 { 2 } else { 20 }, y + 3, 2, 1, dark);
         }
         for (i, x) in [6, 9, 15, 18].iter().enumerate() { let (dx, up) = p.legs[i]; let t = y + 8; g.rect(x + dx as i32, t, 1, (17 - t - up as i32).max(0), dark) }
         for x in [8, 14] { let x = x + p.look as i32; match p.eyes { Eyes::Open => { g.rect(x, y + 2, 3, 3, ink); g.rect(x + 1, y + 2, 1, 1, CREAM) } Eyes::Shut => g.rect(x, y + 4, 3, 1, ink), Eyes::Happy => { g.rect(x, y + 3, 3, 1, ink); g.rect(x, y + 4, 1, 1, ink); g.rect(x + 2, y + 4, 1, 1, ink) } } }
@@ -57,7 +57,7 @@ pub fn draw(who: Who, p: &Pose) -> Grid {
         for (i, s) in spots.iter().enumerate() { let (dx, up) = p.legs[i]; let t = y + h; g.rect(x + s + dx as i32, t, 1, (17 - t - up as i32).max(0), mix(c, ink, 0.12)) }
         for ex in [x + 2, x + w - 3] {
             let ex = ex + p.look as i32;
-            match p.eyes { Eyes::Open => g.rect(ex, y + 2, 1, 2, ink), Eyes::Shut => g.rect(ex, y + 3, 1, 1, ink), Eyes::Happy => { g.rect(ex, y + 2, 1, 1, ink); g.rect(ex - 1, y + 3, 1, 1, ink); g.rect(ex + 1, y + 3, 1, 1, ink) } }
+            match p.eyes { Eyes::Open => g.rect(ex, y + 2, 1, 2, ink), Eyes::Shut => g.rect(ex - 1, y + 3, 3, 1, mix(c, ink, 0.7)), Eyes::Happy => { g.rect(ex, y + 2, 1, 1, ink); g.rect(ex - 1, y + 3, 1, 1, ink); g.rect(ex + 1, y + 3, 1, 1, ink) } }
         }
         match who { // one small thing each owns
             Who::Opus => { g.rect(x, y + h - 3, w, 1, SKY); g.rect(x + w - 3, y + h - 2, 2, 2, SKY) }                       // scarf
@@ -67,13 +67,13 @@ pub fn draw(who: Who, p: &Pose) -> Grid {
             _ => {}
         }
     }
-    if p.zzz > 0 { let k = p.zzz as i32; g.rect(19, 4 - k, 3, 1, CREAM); g.rect(20, 5 - k, 1, 1, CREAM); g.rect(19, 6 - k, 3, 1, CREAM) }
+    if p.zzz > 0 { let k = p.zzz as i32; g.rect(19, 3 - k, 4, 1, CREAM); g.rect(21, 4 - k, 1, 1, CREAM); g.rect(20, 5 - k, 1, 1, CREAM); g.rect(19, 6 - k, 4, 1, CREAM) }
     g
 }
 
 /// Walk cycle: two leg pairs, half a cycle apart. `p` in 0..1. A cycle covers 4 sprite pixels.
 pub fn walk(p: f32, right: bool) -> Pose {
-    let leg = |ph: f32| { let ph = ph.fract(); let dx = if ph < 0.5 { 1.0 - 4.0 * ph } else { 4.0 * ph - 3.0 }; ((if right { dx } else { -dx }).round() as i8, (ph >= 0.55 && ph < 0.95) as i8) };
+    let leg = |ph: f32| { let ph = ph.fract(); let dx = if ph < 0.5 { 1.0 - 4.0 * ph } else { 4.0 * ph - 3.0 }; ((if right { dx } else { -dx }).round() as i8, (0.55..0.95).contains(&ph) as i8) };
     let (a, b) = (leg(p), leg(p + 0.5));
     let swing = if p < 0.5 { 1 } else { 0 };
     Pose { legs: [a, b, a, b], arms: (swing, 1 - swing), look: if right { 1 } else { -1 }, ..Pose::default() }
@@ -86,12 +86,16 @@ pub enum Act { Idle, Walk(f32), Sit, Sleep, Wave, Cheer, Sad, Jump { from: (f32,
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ledge { pub x0: f32, pub x1: f32, pub y: f32 }
 
-pub struct Pet { pub who: Who, pub x: f32, pub y: f32, pub plat: usize, pub act: Act, pub t: f32, until: f32, step: f32, right: bool, seed: u32 }
+pub struct Pet { pub who: Who, pub x: f32, pub y: f32, pub plat: usize, pub act: Act, pub t: f32, until: f32, step: f32, right: bool, seed: u32,
+    /// Guests belong to a running subagent and go home when it ends.
+    pub agent: Option<String>, pub leaving: bool,
+    /// Placement id, and the image now shown.
+    pub id: u32, pub shown: Option<u32> }
 
 pub const SCALE: f32 = 3.0;
 
 impl Pet {
-    pub fn new(who: Who, x: f32, seed: u32) -> Pet { Pet { who, x, y: -1.0, plat: 0, act: Act::Idle, t: 0.0, until: 2.0, step: 0.0, right: true, seed } }
+    pub fn new(who: Who, x: f32, seed: u32) -> Pet { Pet { who, x, y: -1.0, plat: 0, act: Act::Idle, t: 0.0, until: 2.0, step: 0.0, right: true, seed, agent: None, leaving: false, id: seed, shown: None } }
     fn rnd(&mut self) -> f32 { self.seed ^= self.seed << 13; self.seed ^= self.seed >> 17; self.seed ^= self.seed << 5; (self.seed % 10_000) as f32 / 10_000.0 }
     pub fn set(&mut self, act: Act, secs: f32) { if !matches!(self.act, Act::Jump { .. }) { self.act = act; self.t = 0.0; self.until = secs } }
     pub fn tick(&mut self, dt: f32, ledges: &[Ledge], quiet: bool) {
@@ -104,7 +108,8 @@ impl Pet {
         match self.act {
             Act::Walk(to) => {
                 let to = to.clamp(lo, hi);
-                let d = (to - self.x).clamp(-18.0 * dt, 18.0 * dt);
+                let v = dt * if self.leaving { 44.0 } else if self.agent.is_some() { 26.0 } else { 18.0 };
+                let d = (to - self.x).clamp(-v, v);
                 self.right = to > self.x; self.x += d;
                 self.step = (self.step + d.abs() / (4.0 * SCALE)).fract();
                 if (to - self.x).abs() < 0.5 { self.set(Act::Idle, 2.0) }
@@ -117,13 +122,14 @@ impl Pet {
                 if self.t > 1.0 { self.plat = plat; self.y = to.1; self.act = Act::Idle; self.t = 0.0; self.until = 1.5 }
                 return;
             }
+            _ if self.t > self.until && self.leaving => self.set(Act::Walk(-1e6), 99.0),
             _ if self.t > self.until => {
                 let r = self.rnd();
                 let near = ledges.iter().enumerate().filter(|(i, n)| *i != self.plat && (n.y - l.y).abs() < 420.0 && n.x1 - n.x0 > 2.0 * half)
                     .map(|(i, n)| (i, self.x.clamp(n.x0 + half, n.x1 - half), n.y)).find(|n| (n.1 - self.x).abs() < 90.0);
                 match r {
                     r if r < 0.45 => { let to = lo + self.rnd() * (hi - lo); self.set(Act::Walk((self.x + (to - self.x).clamp(-260.0, 260.0)).clamp(lo, hi)), 99.0) }
-                    r if r < 0.55 && near.is_some() => { let n = near.unwrap_or_default(); self.set(Act::Jump { from: (self.x, self.y), to: (n.1, n.2), plat: n.0 }, 9.0) }
+                    r if r < 0.55 && near.is_some() && self.agent.is_none() => { let n = near.unwrap_or_default(); self.set(Act::Jump { from: (self.x, self.y), to: (n.1, n.2), plat: n.0 }, 9.0) }
                     r if r < 0.75 => { let s = 8.0 + 10.0 * r; self.set(Act::Sit, s) }
                     r if r < 0.85 && quiet => self.set(Act::Sleep, 40.0),
                     _ => self.set(Act::Idle, 3.0 + 4.0 * r),
@@ -136,6 +142,8 @@ impl Pet {
     }
     /// Height above the ledge while hopping, in screen pixels.
     pub fn lift(&self) -> f32 { if self.act == Act::Cheer { let p = (self.t * 1.7).fract(); (40.0 * p * (1.0 - p)).max(0.0) } else { 0.0 } }
+    /// A guest whose work is over has reached the door.
+    pub fn home(&self) -> bool { self.leaving && self.plat == 0 && self.x < W as f32 * SCALE / 2.0 + 2.0 && matches!(self.act, Act::Walk(_) | Act::Idle) }
     pub fn moving(&self) -> bool { matches!(self.act, Act::Walk(_) | Act::Jump { .. } | Act::Cheer | Act::Wave) }
     pub fn pose(&self) -> Pose {
         let t = self.t;
@@ -160,11 +168,25 @@ pub fn meet(pets: &mut [Pet]) {
     for i in 1..pets.len() {
         let (a, b) = pets.split_at_mut(i);
         let (a, b) = (&mut a[i - 1], &mut b[0]);
-        if a.plat != b.plat || (a.x - b.x).abs() > W as f32 * SCALE * 0.95 { continue }
+        if a.leaving || b.leaving || a.plat != b.plat || (a.x - b.x).abs() > W as f32 * SCALE * 0.95 { continue }
         let side = if a.x <= b.x { 1.0 } else { -1.0 };
         let toward = |p: &Pet, s: f32| matches!(p.act, Act::Walk(to) if (to - p.x) * s > 0.0);
-        if toward(a, side) || toward(b, -side) { a.set(Act::Wave, 2.2); b.set(Act::Wave, 2.2) }
+        if toward(a, side) || toward(b, -side) { if a.agent.is_some() || b.agent.is_some() { continue } a.set(Act::Wave, 2.2); b.set(Act::Wave, 2.2) }
         else if !a.moving() && !b.moving() { let (x, y) = (a.x - side * 160.0, b.x + side * 160.0); a.set(Act::Walk(x), 9.0); b.set(Act::Walk(y), 9.0) }
+    }
+}
+
+/// One guest per running subagent whose model is known, at most six.
+pub fn guests(pets: &mut Vec<Pet>, agents: &[crate::model::Agent]) {
+    use crate::model::St;
+    let busy = |a: &crate::model::Agent| matches!(a.st, St::Running | St::Waiting);
+    for p in pets.iter_mut().filter(|p| !p.leaving) { if let Some(id) = &p.agent && !agents.iter().any(|a| a.id == *id && busy(a)) { p.leaving = true; p.set(Act::Cheer, 2.4) } }
+    for (i, a) in agents.iter().enumerate().skip(1) {
+        if busy(a) && a.model.is_some() && pets.len() < 8 && !pets.iter().any(|p| p.agent.as_ref() == Some(&a.id)) {
+            let mut p = Pet::new(who(a.model.as_deref()), 0.0, 7919 * (i as u32 + 3));
+            p.agent = Some(a.id.clone()); p.set(Act::Walk(220.0 + 110.0 * (i % 8) as f32), 99.0);
+            pets.push(p);
+        }
     }
 }
 
@@ -175,6 +197,17 @@ mod tests {
     fn planted_feet_do_not_slide() {
         // While a foot is down, body travel (4 px per cycle) plus foot offset stays within rounding.
         for i in 0..10 { let p = i as f32 / 20.0; let world = 4.0 * p + walk(p, true).legs[0].0 as f32; assert!((world - 1.0).abs() <= 0.51, "{p}: {world}") }
+    }
+    #[test]
+    fn guests_come_and_go_home() {
+        let mut s = crate::model::State::default();
+        let mut go = |k: &str| { s.apply(&crate::proto::Ev { kind: k.into(), agent: Some("a".into()), agent_type: Some("x".into()), model: Some("claude-haiku-5-5".into()), ..Default::default() }); s.agents.clone() };
+        let (mut pets, l) = (vec![Pet::new(Who::Ferris, 900.0, 5)], [Ledge { x0: 0.0, x1: 1500.0, y: 60.0 }]);
+        go("SubagentStart"); guests(&mut pets, &go("AgentMeta"));
+        assert_eq!((pets.len(), pets[1].who), (2, Who::Haiku));
+        let done = go("SubagentStop");
+        for _ in 0..3000 { guests(&mut pets, &done); for p in &mut pets { p.tick(0.033, &l, false) } meet(&mut pets); pets.retain(|p| !p.home()) }
+        assert_eq!(pets.len(), 1);
     }
     #[test]
     fn species_follow_the_model() {

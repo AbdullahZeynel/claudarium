@@ -83,12 +83,11 @@ impl Canvas {
     }
     pub fn sprite(&mut self, g: &crate::mascot::Grid, x: f32, y: f32, s: f32, a: f32) {
         if !self.fine { return }
-        for (i, c) in g.px.iter().enumerate() { if let Some(c) = c {
-            if let Some(r) = tiny_skia::Rect::from_xywh(x + (i % g.w) as f32 * s, y + (i / g.w) as f32 * s, s, s) {
+        for (i, c) in g.px.iter().enumerate() { if let Some(c) = c
+            && let Some(r) = tiny_skia::Rect::from_xywh(x + (i % g.w) as f32 * s, y + (i / g.w) as f32 * s, s, s) {
                 let mut p = Self::paint(*c, a); p.anti_alias = false;
                 self.pm.fill_rect(r, &p, self.t, None);
-            }
-        } }
+            } }
     }
     /// Without kitty graphics: 2x4 dots per cell in braille, solid areas as background. Only blank cells are used, so text always wins.
     pub fn to_cells(&self, area: Rect, buf: &mut Buffer) {
@@ -119,7 +118,7 @@ pub fn at(p: [(f32, f32); 4], t: f32) -> (f32, f32) {
 /// Send a pixmap to kitty through a temp file it deletes itself (the documented `t=t` transport).
 pub fn transmit(out: &mut Vec<u8>, pm: &Pixmap, id: u32, n: u64, action: &str) {
     let mut raw = pm.data().to_vec();
-    for p in raw.chunks_exact_mut(4) { let a = p[3] as u32; if a != 0 && a != 255 { for c in &mut p[..3] { *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8 } } }
+    for p in raw.as_chunks_mut::<4>().0 { let a = p[3] as u32; if a != 0 && a != 255 { for c in &mut p[..3] { *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8 } } }
     let path = format!("/dev/shm/tty-graphics-protocol-claudarium-{}-{n}", std::process::id());
     let ok = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).and_then(|mut f| f.write_all(&raw));
     if ok.is_ok() { let _ = write!(out, "\x1b_Ga={action},q=2,f=32,t=t,s={},v={},i={id};{}\x1b\\", pm.width(), pm.height(), B64.encode(&path)); }

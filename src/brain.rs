@@ -60,7 +60,7 @@ fn refs(file: &str, line: &str, all: &HashSet<String>) -> Vec<(String, Link)> {
                 out.extend(find(dir.join(&m), &[".rs", "/mod.rs"]).or_else(|| find(dir.join(stem).join(&m), &[".rs", "/mod.rs"])).map(|f| (f, Link::Import)));
             } else if let Some(u) = t.strip_prefix("use crate::") {
                 let root = file.find("src/").map_or("", |i| &file[..i + 4]);
-                let names: Vec<String> = if let Some(g) = u.strip_prefix('{') { let mut d = 0; g.split(|c: char| { if c == '{' { d += 1 } if c == '}' { d -= 1 } c == ',' && d == 0 }).map(|s| word(s.trim())).collect() } else { vec![word(u)] };
+                let names: Vec<String> = if let Some(g) = u.strip_prefix('{') { let mut d = 0; g.split(|c: char| { d += (c == '{') as i32 - (c == '}') as i32; c == ',' && d == 0 }).map(|s| word(s.trim())).collect() } else { vec![word(u)] };
                 out.extend(names.iter().filter(|n| !n.is_empty()).filter_map(|n| find(Path::new(root).join(n), &[".rs", "/mod.rs"])).map(|f| (f, Link::Import)));
             }
         }
@@ -78,12 +78,11 @@ fn refs(file: &str, line: &str, all: &HashSet<String>) -> Vec<(String, Link)> {
                 if !rel.is_empty() { out.extend(find(base.join(&rel), &[".py", "/__init__.py"]).or_else(|| (dots == 0).then(|| find(PathBuf::from(&rel), &[".py", "/__init__.py"])).flatten()).map(|f| (f, Link::Import))) }
             }
         }
-        "dart" => if t.starts_with("import ") || t.starts_with("export ") || t.starts_with("part ") {
-            if let Some(s) = quoted(t) {
+        "dart" => if (t.starts_with("import ") || t.starts_with("export ") || t.starts_with("part "))
+            && let Some(s) = quoted(t) {
                 let root = file.find("lib/").map(|i| &file[..i + 4]);
                 out.extend(match s.strip_prefix("package:").and_then(|p| p.split_once('/')) { Some((_, rest)) => root.and_then(|r| find(Path::new(r).join(rest), &[""])), None => find(dir.join(s), &[""]) }.map(|f| (f, Link::Import)));
-            }
-        },
+            },
         "go" | "c" | "h" | "cpp" => if t.starts_with("#include \"") { out.extend(quoted(t).and_then(|s| find(dir.join(s), &[""])).map(|f| (f, Link::Import))) },
         "md" | "mdx" => for (i, _) in line.match_indices("](") {
             let s = line[i + 2..].split([')', '#', ' ']).next().unwrap_or("");
@@ -99,7 +98,7 @@ fn refs(file: &str, line: &str, all: &HashSet<String>) -> Vec<(String, Link)> {
 pub fn scan(root: &Path, old: &Brain) -> Brain {
     let mut files = vec![];
     for e in WalkBuilder::new(root).follow_links(false).require_git(false).max_depth(Some(12)).filter_entry(|e| !VENDOR.contains(&e.file_name().to_string_lossy().as_ref())).build().flatten() {
-        if e.file_type().is_some_and(|t| t.is_file()) && !is_secret(&e.file_name().to_string_lossy()) { if let Some(p) = e.path().strip_prefix(root).ok().and_then(tidy) { files.push(p) } }
+        if e.file_type().is_some_and(|t| t.is_file()) && !is_secret(&e.file_name().to_string_lossy()) && let Some(p) = e.path().strip_prefix(root).ok().and_then(tidy) { files.push(p) }
         if files.len() >= MAX_FILES { break }
     }
     files.sort();
@@ -117,7 +116,7 @@ pub fn scan(root: &Path, old: &Brain) -> Brain {
     for f in files.iter().filter(|f| sort(f) == Sort::Test) { // same base name
         let name = f.rsplit('/').next().unwrap_or(f);
         let base = name.replacen("test_", "", 1).replace("_test.", ".").replace(".test.", ".").replace(".spec.", ".");
-        if base != name { if let Some(t) = files.iter().find(|x| *x != f && sort(x) == Sort::Code && x.rsplit('/').next() == Some(&base)) { links.push((f.clone(), t.clone(), Link::Tests, format!("{name} ~ {base}"))) } }
+        if base != name && let Some(t) = files.iter().find(|x| *x != f && sort(x) == Sort::Code && x.rsplit('/').next() == Some(&base)) { links.push((f.clone(), t.clone(), Link::Tests, format!("{name} ~ {base}"))) }
     }
     let mut deg: HashMap<&str, usize> = HashMap::new();
     for l in &links { *deg.entry(&l.0).or_default() += 1; *deg.entry(&l.1).or_default() += 1; }

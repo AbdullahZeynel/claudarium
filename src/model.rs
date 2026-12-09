@@ -105,9 +105,8 @@ impl State {
                 a.doing = format!("{tool} {what}").trim().to_owned();
                 a.log.push((e.ts, a.doing.clone()));
                 if let Some(p) = &e.path { a.at = Some((e.ts, p.clone())) }
-                if matches!(tool.as_str(), "Agent" | "Task") {
-                    if let Some(t) = &e.tool_id { self.calls.insert(t.clone(), (e.agent.clone(), e.text.clone().unwrap_or_default())); }
-                }
+                if matches!(tool.as_str(), "Agent" | "Task")
+                    && let Some(t) = &e.tool_id { self.calls.insert(t.clone(), (e.agent.clone(), e.text.clone().unwrap_or_default())); }
             }
             "PostToolUse" => {
                 if a.st == St::Waiting { a.st = St::Running }

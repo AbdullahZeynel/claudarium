@@ -4,7 +4,8 @@ use std::{path::{Path, PathBuf}, process::Command, sync::mpsc::{Receiver, channe
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Commit { pub hash: String, pub parents: Vec<String>, pub author: String, pub time: i64, pub refs: Vec<String>, pub subject: String,
     pub lane: usize, /// Line pieces from this row to the next: (from lane, to lane, colour lane).
-    pub edges: Vec<(usize, usize, usize)> }
+    pub edges: Vec<(usize, usize, usize)>, /// Lanes that end at this commit.
+    joins: Vec<usize> }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Repo { pub branch: String, pub head: String, pub commits: Vec<Commit>, pub staged: usize, pub unstaged: usize, pub untracked: usize,
@@ -24,17 +25,18 @@ pub fn lanes(commits: &mut [Commit]) {
         });
         c.lane = lane;
         let before = open.clone();
+        c.joins = (0..open.len()).filter(|i| open[*i].as_ref() == Some(&c.hash)).collect();
         for o in open.iter_mut().filter(|o| o.as_ref() == Some(&c.hash)) { *o = None }
         for (n, p) in c.parents.iter().enumerate() {
-            let to = if let Some(i) = open.iter().position(|o| o.as_ref() == Some(p)) { i }
-                else if n == 0 { open[lane] = Some(p.clone()); lane }
+            // The first parent always stays in this lane; lanes waiting for the same commit meet there later.
+            let to = if n == 0 { open[lane] = Some(p.clone()); lane }
+                else if let Some(i) = open.iter().position(|o| o.as_ref() == Some(p)) { i }
                 else { let i = open.iter().enumerate().position(|(i, o)| o.is_none() && i != lane).unwrap_or_else(|| { open.push(None); open.len() - 1 }); open[i] = Some(p.clone()); i };
             c.edges.push((lane, to, if n == 0 { lane } else { to }));
         }
         for (i, b) in before.iter().enumerate() {
             if b.is_some() && b.as_ref() != Some(&c.hash) { c.edges.push((i, i, i)) }
         }
-        // Other lanes that were also waiting for this commit end here; their last piece is drawn by the row above.
         while open.last() == Some(&None) { open.pop(); }
     }
 }
@@ -42,9 +44,8 @@ pub fn lanes(commits: &mut [Commit]) {
 /// Lanes that point at the same commit must bend into it: rewrite the previous row's straight pieces.
 fn converge(commits: &mut [Commit]) {
     for i in 1..commits.len() {
-        let lane = commits[i].lane;
-        let live: Vec<usize> = commits[i].edges.iter().map(|e| e.0).collect();
-        for e in &mut commits[i - 1].edges { if !live.contains(&e.1) || (e.1 != lane && !live.contains(&e.1)) { e.1 = lane } }
+        let (lane, joins) = (commits[i].lane, commits[i].joins.clone());
+        for e in &mut commits[i - 1].edges { if joins.contains(&e.1) { e.1 = lane } }
     }
 }
 
@@ -101,6 +102,7 @@ mod tests {
         lanes(&mut v); converge(&mut v);
         assert_eq!(v.iter().take(3).map(|c| c.lane).collect::<Vec<_>>(), [0, 1, 0]);
         assert!(v[0].edges.contains(&(0, 0, 0)) && v[0].edges.contains(&(0, 1, 1)));
+        assert_eq!(v[3].lane, 0);
         assert!(v[2].edges.iter().all(|e| e.1 == v[3].lane), "{:?}", v[2]);
         assert!(v[3].edges.is_empty());
     }
