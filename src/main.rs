@@ -1,5 +1,7 @@
 mod app;
+mod brain;
 mod canvas;
+mod ext;
 mod git;
 mod layout;
 mod mascot;

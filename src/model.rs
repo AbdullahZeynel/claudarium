@@ -30,6 +30,8 @@ pub struct Agent {
     pub result: Option<String>,
     pub log: Vec<(u64, String)>,
     pub files: Vec<String>,
+    /// Last file a tool event named, and when.
+    pub at: Option<(u64, String)>,
 }
 
 /// Real events that may cause an animation.
@@ -52,7 +54,7 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         let root = Agent { id: String::new(), parent: None, title: "Claude".into(), kind: "main session".into(), model: None, st: St::Idle,
-            start: 0, end: None, doing: String::new(), result: None, log: vec![], files: vec![] };
+            start: 0, end: None, doing: String::new(), result: None, log: vec![], files: vec![], at: None };
         State { agents: vec![root], tasks: vec![], status: Default::default(), timeline: vec![], calls: HashMap::new() }
     }
 }
@@ -66,7 +68,7 @@ impl State {
         // First sight can be a late or partial event; it is still evidence that the agent exists.
         let kind = e.agent_type.clone().unwrap_or_else(|| "agent".into());
         self.agents.push(Agent { id: id.clone(), parent: Some(String::new()), title: kind.clone(), kind, model: None, st: St::Running,
-            start: e.ts, end: None, doing: String::new(), result: None, log: vec![], files: vec![] });
+            start: e.ts, end: None, doing: String::new(), result: None, log: vec![], files: vec![], at: None });
         self.agents.len() - 1
     }
 
@@ -86,6 +88,8 @@ impl State {
             if e.model.is_some() { self.agents[0].model = e.model.clone() }
             return fx;
         }
+        // Claude Code's own internal helpers report a stop without a start or a type. They are not agents of the user's work.
+        if e.kind == "SubagentStop" && e.agent_type.as_deref().unwrap_or("").is_empty() && !self.agents.iter().any(|a| Some(&a.id) == e.agent.as_ref()) { return fx }
         let i = self.idx(e);
         if self.agents[i].start == 0 { self.agents[i].start = e.ts }
         let tool = e.tool.clone().unwrap_or_default();
@@ -93,11 +97,14 @@ impl State {
         let a = &mut self.agents[i];
         match e.kind.as_str() {
             "SessionStart" => { a.st = St::Idle; if e.model.is_some() { a.model = e.model.clone() } }
-            "UserPromptSubmit" => { a.st = St::Running; a.doing = "thinking about your prompt".into(); a.end = None; fx.push(Fx::Prompt) }
+            "UserPromptSubmit" => { a.st = St::Running; a.doing = "thinking about your prompt".into(); a.end = None;
+                // Background agents hand their result back as a prompt; that is not the user speaking.
+                if what.starts_with('<') { a.doing = "reading an agent's result".into() } else { fx.push(Fx::Prompt) } }
             "PreToolUse" => {
                 a.st = St::Running;
                 a.doing = format!("{tool} {what}").trim().to_owned();
                 a.log.push((e.ts, a.doing.clone()));
+                if let Some(p) = &e.path { a.at = Some((e.ts, p.clone())) }
                 if matches!(tool.as_str(), "Agent" | "Task") {
                     if let Some(t) = &e.tool_id { self.calls.insert(t.clone(), (e.agent.clone(), e.text.clone().unwrap_or_default())); }
                 }
@@ -161,6 +168,13 @@ mod tests {
         assert_eq!(s.agents.len(), 2);
         assert_eq!((s.agents[1].title.as_str(), s.agents[1].st, s.agents[1].result.as_deref()), ("Say hi", St::Done, Some("hi")));
         assert_eq!(s.agents[0].st, St::Done);
+    }
+    #[test]
+    fn internal_helpers_are_not_agents() {
+        let mut s = State::default();
+        assert!(s.apply(&Ev { agent_type: Some(String::new()), ..ev("SubagentStop", "x", "") }).is_empty());
+        assert_eq!(s.agents.len(), 1);
+        assert!(s.apply(&Ev { text: Some("<agent-message from=".into()), ..ev("UserPromptSubmit", "", "") }).is_empty());
     }
     #[test]
     fn nested_and_partial() {

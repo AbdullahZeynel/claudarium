@@ -134,6 +134,8 @@ impl Pet {
         self.x = self.x.clamp(lo, hi);
         self.y = l.y;
     }
+    /// Height above the ledge while hopping, in screen pixels.
+    pub fn lift(&self) -> f32 { if self.act == Act::Cheer { let p = (self.t * 1.7).fract(); (40.0 * p * (1.0 - p)).max(0.0) } else { 0.0 } }
     pub fn moving(&self) -> bool { matches!(self.act, Act::Walk(_) | Act::Jump { .. } | Act::Cheer | Act::Wave) }
     pub fn pose(&self) -> Pose {
         let t = self.t;
@@ -146,7 +148,7 @@ impl Pet {
             Act::Sit => Pose { low: 2, arms: (1, 1), ..d },
             Act::Sleep => Pose { low: 2, arms: (1, 1), eyes: Eyes::Shut, zzz: 1 + (t / 1.2) as u8 % 3, ..d },
             Act::Wave => Pose { arms: (0, -2 - 2 * hop(t * 2.0)), eyes: Eyes::Happy, ..d },
-            Act::Cheer => Pose { arms: (-3, -3), eyes: Eyes::Happy, low: -2 * hop(t * 1.8), ..d },
+            Act::Cheer => Pose { arms: (-2, -2), eyes: Eyes::Happy, legs: if self.lift() > 2.0 { [(0, 1), (0, 0), (0, 0), (0, 1)] } else { [(0, 0); 4] }, ..d },
             Act::Sad => Pose { low: 1, arms: (2, 2), eyes: Eyes::Shut, ..d },
             Act::Jump { .. } => if t < 0.25 || t > 0.87 { Pose { low: 1, arms: (1, 1), ..d } } else { Pose { arms: (-2, -2), legs: [(-1, 0), (0, 0), (0, 0), (1, 0)], ..d } },
         }

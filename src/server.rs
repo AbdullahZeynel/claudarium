@@ -187,8 +187,7 @@ fn serve_client(hub: Shared, stream: UnixStream, input: Arc<Mutex<Box<dyn Write 
                 if let Some((t, a)) = meta { read_agent_meta(hub.clone(), t, a) }
             },
             ToServer::Status(v) => {
-                let keep = json!({ "context_window": v["context_window"], "rate_limits": v["rate_limits"], "effort": v["effort"],
-                    "cost": v["cost"], "model": v["model"], "version": v["version"], "session_name": v["session_name"] });
+                let keep = json!({ "context_window": { "used_percentage": v["context_window"]["used_percentage"] }, "rate_limits": v["rate_limits"], "effort": v["effort"], "model": v["model"] });
                 let mut h = hub.lock().unwrap();
                 if h.events.iter().rev().find_map(|e| e.status.as_ref()) != Some(&keep) {
                     h.event(Ev { kind: "Status".into(), model: v["model"]["id"].as_str().map(str::to_owned), status: Some(keep), ..Ev::default() });
