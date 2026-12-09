@@ -2,7 +2,7 @@
 import fcntl, os, pty, re, select, struct, subprocess, tempfile, termios, time, unittest
 from pathlib import Path
 BIN = os.environ.get("CLAUDARIUM_BIN", str(Path(__file__).parent.parent / "target/release/claudarium"))
-CHILD = r"""printf 'READY\033[?2004h\n'; while IFS= read -r l; do case "$l" in *size*) stty size;; *copy*) printf '\033]52;c;aGVsbG8=\007COPIED\n';; *ask*) printf '\033]52;c;?\007ASKED\n';; *) printf 'GOT[%s]\n' "$l" | cat -v;; esac; done"""
+CHILD = r"""printf 'READY\033[?2004h\n'; while IFS= read -r l; do case "$l" in *size*) stty size;; *copy*) printf '\033]52;c;aGVsbG8=\007COPIED\n';; *ask*) printf '\033]52;c;?\007ASKED\n';; *many*) echo FIRST-MARKER; seq 1 300 | sed 's/.*/-/'; echo LAST-MARKER;; *) printf 'GOT[%s]\n' "$l" | cat -v;; esac; done"""
 
 class Window:
     def __init__(self, d, env, *args, size=(40, 140)):
@@ -59,4 +59,34 @@ class T(unittest.TestCase):
         log = "".join(f.read_text() for f in Path(self.t.name, "state").rglob("events-*.jsonl"))
         self.assertEqual(log.count('"QueueSent"'), 1, "and only once")
         c.close(); a.send(b"\x00q"); self.assertEqual(a.wait(), 0)
+    def test_scrollback_in_inline_mode(self):
+        a = Window(self.d, self.env); self.assertTrue(a.until("READY"))
+        a.send(b"many\r"); self.assertTrue(a.until("LAST-MARKER"))
+        for _ in range(12): a.send(b"\x1b[<64;60;20M" * 10); time.sleep(0.05)  # a real wheel sends one report at a time
+        self.assertTrue(a.until("FIRST-MARKER", 3), "wheel up shows earlier lines")
+        a.send(b"x"); self.assertTrue(a.until("LAST-MARKER", 3), "typing returns to the bottom")
+        a.send(b"\x00q"); self.assertEqual(a.wait(), 0)
+    def test_layouts_editor_and_notifications(self):
+        import json
+        t = self.t.name; bin_ = t + "/bin"; os.mkdir(bin_)
+        Path(bin_, "kitty").write_text("#!/bin/sh\necho \"$@\" >> %s/kitty.log\n" % t); os.chmod(bin_ + "/kitty", 0o755)
+        Path(self.d, "notes.md").write_text("hi")
+        env = {**self.env, "PATH": bin_ + ":" + self.env["PATH"], "EDITOR": "myeditor", "KITTY_WINDOW_ID": "1"}
+        a = Window(self.d, env); self.assertTrue(a.until("READY"))
+        a.send(b"\x00Smine\r"); time.sleep(1)
+        self.assertIn("mine", json.loads(Path(t, "state/claudarium/layouts.json").read_text()), "named layout saved")
+        a.send(b"\x00enotes\r"); time.sleep(1.5)
+        a.send(b"\x00d")
+        for _ in range(50):
+            log = Path(t, "kitty.log").read_text()
+            if "--panel" in log: break
+            time.sleep(0.1)
+        self.assertRegex(log, r"exec myeditor.*notes.md", "the editor opens in a new kitty window")
+        self.assertIn("--panel", log, "a detached panel opens in a new kitty window")
+        sock = t + "/run/claudarium/" + os.listdir(t + "/run/claudarium")[0]
+        a.send(b"\x1b[O"); time.sleep(0.5)  # the window loses focus
+        subprocess.run([BIN, "hook"], input=json.dumps({"hook_event_name": "PermissionRequest", "tool_name": "Bash"}).encode(), env={**self.env, "CLAUDARIUM_SOCK": sock}, check=True)
+        self.assertTrue(a.until("needs you", 4) or b"]99;" in a.read(1))
+        self.assertIn(b"\x1b]99;i=claudarium;Claude needs you", a.out, "kitty desktop notification when unfocused")
+        a.send(b"\x00q"); self.assertEqual(a.wait(), 0)
 if __name__ == "__main__": unittest.main()
