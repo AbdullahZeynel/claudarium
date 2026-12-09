@@ -71,6 +71,19 @@ pub fn draw(who: Who, p: &Pose) -> Grid {
     g
 }
 
+/// Home. The windows are lit while subagents are out working; smoke rises from the chimney.
+pub fn house(lit: bool, puff: u8) -> Grid {
+    let mut g = Grid { w: W, h: H, px: vec![None; W * H] };
+    let (wall, roof, wood, glass) = ([120, 98, 78], [164, 76, 52], [66, 46, 36], if lit { [250, 205, 112] } else { [52, 50, 52] });
+    g.rect(17, 3, 2, 5, mix(roof, wood, 0.5));
+    if lit { for k in 0..2 { let h = (puff as i32 + k * 2) % 4; g.rect(17 + h % 2, 2 - h, 1 + h / 2, 1, mix(CREAM, wood, 0.25 + 0.15 * h as f32)) } }
+    for i in 0..6 { g.rect(11 - i * 2, 3 + i, 2 + i * 4, 1, if i % 2 == 0 { roof } else { mix(roof, wood, 0.2) }) }
+    g.rect(2, 9, 20, 9, wall); g.rect(2, 9, 20, 1, mix(wall, wood, 0.4));
+    g.rect(10, 11, 5, 7, wood); g.rect(11, 12, 3, 6, if lit { mix(glass, wood, 0.35) } else { mix(wood, wall, 0.2) });
+    for x in [4, 17] { g.rect(x, 11, 4, 4, wood); g.rect(x + if x == 4 { 0 } else { 1 }, 12, 3, 2, glass) }
+    g
+}
+
 /// Walk cycle: two leg pairs, half a cycle apart. `p` in 0..1. A cycle covers 4 sprite pixels.
 pub fn walk(p: f32, right: bool) -> Pose {
     let leg = |ph: f32| { let ph = ph.fract(); let dx = if ph < 0.5 { 1.0 - 4.0 * ph } else { 4.0 * ph - 3.0 }; ((if right { dx } else { -dx }).round() as i8, (0.55..0.95).contains(&ph) as i8) };
@@ -88,17 +101,19 @@ pub struct Ledge { pub x0: f32, pub x1: f32, pub y: f32 }
 
 pub struct Pet { pub who: Who, pub x: f32, pub y: f32, pub plat: usize, pub act: Act, pub t: f32, until: f32, step: f32, right: bool, seed: u32,
     /// Guests belong to a running subagent and go home when it ends.
-    pub agent: Option<String>, pub leaving: bool,
+    pub agent: Option<String>, /// Where the house door is; set by the window.
+    pub door: f32, pub leaving: bool,
     /// Placement id, and the image now shown.
     pub id: u32, pub shown: Option<u32> }
 
 pub const SCALE: f32 = 3.0;
 
 impl Pet {
-    pub fn new(who: Who, x: f32, seed: u32) -> Pet { Pet { who, x, y: -1.0, plat: 0, act: Act::Idle, t: 0.0, until: 2.0, step: 0.0, right: true, seed, agent: None, leaving: false, id: seed, shown: None } }
+    pub fn new(who: Who, x: f32, seed: u32) -> Pet { Pet { who, x, y: -1.0, plat: 0, act: Act::Idle, t: 0.0, until: 2.0, step: 0.0, right: true, seed, door: 0.0, agent: None, leaving: false, id: seed, shown: None } }
     fn rnd(&mut self) -> f32 { self.seed ^= self.seed << 13; self.seed ^= self.seed >> 17; self.seed ^= self.seed << 5; (self.seed % 10_000) as f32 / 10_000.0 }
     pub fn set(&mut self, act: Act, secs: f32) { if !matches!(self.act, Act::Jump { .. }) { self.act = act; self.t = 0.0; self.until = secs } }
-    pub fn tick(&mut self, dt: f32, ledges: &[Ledge], quiet: bool) {
+    /// `quiet`: nobody is working. `night`: residents sleep far more.
+    pub fn tick(&mut self, dt: f32, ledges: &[Ledge], quiet: bool, night: bool) {
         if ledges.is_empty() { return }
         if self.plat >= ledges.len() { self.plat = 0; self.y = -1.0 }
         let l = ledges[self.plat];
@@ -107,7 +122,7 @@ impl Pet {
         self.t += dt;
         match self.act {
             Act::Walk(to) => {
-                let to = to.clamp(lo, hi);
+                let to = to.clamp(lo, if self.leaving { self.door.min(hi) } else { hi });
                 let v = dt * if self.leaving { 44.0 } else if self.agent.is_some() { 26.0 } else { 18.0 };
                 let d = (to - self.x).clamp(-v, v);
                 self.right = to > self.x; self.x += d;
@@ -122,7 +137,7 @@ impl Pet {
                 if self.t > 1.0 { self.plat = plat; self.y = to.1; self.act = Act::Idle; self.t = 0.0; self.until = 1.5 }
                 return;
             }
-            _ if self.t > self.until && self.leaving => self.set(Act::Walk(-1e6), 99.0),
+            _ if self.t > self.until && self.leaving => self.set(Act::Walk(1e6), 99.0),
             _ if self.t > self.until => {
                 let r = self.rnd();
                 let near = ledges.iter().enumerate().filter(|(i, n)| *i != self.plat && (n.y - l.y).abs() < 420.0 && n.x1 - n.x0 > 2.0 * half)
@@ -131,7 +146,7 @@ impl Pet {
                     r if r < 0.45 => { let to = lo + self.rnd() * (hi - lo); self.set(Act::Walk((self.x + (to - self.x).clamp(-260.0, 260.0)).clamp(lo, hi)), 99.0) }
                     r if r < 0.55 && near.is_some() && self.agent.is_none() => { let n = near.unwrap_or_default(); self.set(Act::Jump { from: (self.x, self.y), to: (n.1, n.2), plat: n.0 }, 9.0) }
                     r if r < 0.75 => { let s = 8.0 + 10.0 * r; self.set(Act::Sit, s) }
-                    r if r < 0.85 && quiet => self.set(Act::Sleep, 40.0),
+                    r if quiet && r < if night { 0.98 } else { 0.85 } => self.set(Act::Sleep, if night { 120.0 } else { 40.0 }),
                     _ => self.set(Act::Idle, 3.0 + 4.0 * r),
                 }
             }
@@ -143,7 +158,7 @@ impl Pet {
     /// Height above the ledge while hopping, in screen pixels.
     pub fn lift(&self) -> f32 { if self.act == Act::Cheer { let p = (self.t * 1.7).fract(); (40.0 * p * (1.0 - p)).max(0.0) } else { 0.0 } }
     /// A guest whose work is over has reached the door.
-    pub fn home(&self) -> bool { self.leaving && self.plat == 0 && self.x < W as f32 * SCALE / 2.0 + 2.0 && matches!(self.act, Act::Walk(_) | Act::Idle) }
+    pub fn home(&self) -> bool { self.leaving && self.plat == 0 && self.x >= self.door - 2.0 && matches!(self.act, Act::Walk(_) | Act::Idle) }
     pub fn moving(&self) -> bool { matches!(self.act, Act::Walk(_) | Act::Jump { .. } | Act::Cheer | Act::Wave) }
     pub fn pose(&self) -> Pose {
         let t = self.t;
@@ -165,26 +180,29 @@ impl Pet {
 
 /// Two residents that bump into each other stop, greet, then walk apart.
 pub fn meet(pets: &mut [Pet]) {
-    for i in 1..pets.len() {
+    for i in 1..pets.len() { for j in 0..i {
         let (a, b) = pets.split_at_mut(i);
-        let (a, b) = (&mut a[i - 1], &mut b[0]);
+        let (a, b) = (&mut a[j], &mut b[0]);
         if a.leaving || b.leaving || a.plat != b.plat || (a.x - b.x).abs() > W as f32 * SCALE * 0.95 { continue }
         let side = if a.x <= b.x { 1.0 } else { -1.0 };
         let toward = |p: &Pet, s: f32| matches!(p.act, Act::Walk(to) if (to - p.x) * s > 0.0);
         if toward(a, side) || toward(b, -side) { if a.agent.is_some() || b.agent.is_some() { continue } a.set(Act::Wave, 2.2); b.set(Act::Wave, 2.2) }
-        else if !a.moving() && !b.moving() { let (x, y) = (a.x - side * 160.0, b.x + side * 160.0); a.set(Act::Walk(x), 9.0); b.set(Act::Walk(y), 9.0) }
-    }
+        else if !a.moving() && !b.moving() && a.act != Act::Sleep && b.act != Act::Sleep { let (x, y) = (a.x - side * 160.0, b.x + side * 160.0); a.set(Act::Walk(x), 9.0); b.set(Act::Walk(y), 9.0) }
+    } }
 }
 
 /// One guest per running subagent whose model is known, at most six.
-pub fn guests(pets: &mut Vec<Pet>, agents: &[crate::model::Agent]) {
+pub fn guests(pets: &mut Vec<Pet>, agents: &[crate::model::Agent], door: f32) {
+    for p in pets.iter_mut() { p.door = door }
     use crate::model::St;
     let busy = |a: &crate::model::Agent| matches!(a.st, St::Running | St::Waiting);
     for p in pets.iter_mut().filter(|p| !p.leaving) { if let Some(id) = &p.agent && !agents.iter().any(|a| a.id == *id && busy(a)) { p.leaving = true; p.set(Act::Cheer, 2.4) } }
     for (i, a) in agents.iter().enumerate().skip(1) {
-        if busy(a) && a.model.is_some() && pets.len() < 8 && !pets.iter().any(|p| p.agent.as_ref() == Some(&a.id)) {
-            let mut p = Pet::new(who(a.model.as_deref()), 0.0, 7919 * (i as u32 + 3));
-            p.agent = Some(a.id.clone()); p.set(Act::Walk(220.0 + 110.0 * (i % 8) as f32), 99.0);
+        // One at a time through the door.
+        let clear = !pets.iter().any(|p| p.plat == 0 && (p.x - door).abs() < W as f32 * SCALE * 1.1);
+        if clear && busy(a) && a.model.is_some() && pets.len() < 8 && !pets.iter().any(|p| p.agent.as_ref() == Some(&a.id)) {
+            let mut p = Pet::new(who(a.model.as_deref()), door, 7919 * (i as u32 + 3));
+            p.agent = Some(a.id.clone()); p.door = door; p.set(Act::Walk((door - 110.0 * (1 + i % 8) as f32).max(0.0)), 99.0);
             pets.push(p);
         }
     }
@@ -203,10 +221,10 @@ mod tests {
         let mut s = crate::model::State::default();
         let mut go = |k: &str| { s.apply(&crate::proto::Ev { kind: k.into(), agent: Some("a".into()), agent_type: Some("x".into()), model: Some("claude-haiku-5-5".into()), ..Default::default() }); s.agents.clone() };
         let (mut pets, l) = (vec![Pet::new(Who::Ferris, 900.0, 5)], [Ledge { x0: 0.0, x1: 1500.0, y: 60.0 }]);
-        go("SubagentStart"); guests(&mut pets, &go("AgentMeta"));
+        go("SubagentStart"); guests(&mut pets, &go("AgentMeta"), 1400.0);
         assert_eq!((pets.len(), pets[1].who), (2, Who::Haiku));
         let done = go("SubagentStop");
-        for _ in 0..3000 { guests(&mut pets, &done); for p in &mut pets { p.tick(0.033, &l, false) } meet(&mut pets); pets.retain(|p| !p.home()) }
+        for _ in 0..3000 { guests(&mut pets, &done, 1400.0); for p in &mut pets { p.tick(0.033, &l, false, false) } meet(&mut pets); pets.retain(|p| !p.home()) }
         assert_eq!(pets.len(), 1);
     }
     #[test]
@@ -218,6 +236,6 @@ mod tests {
     fn pets_stay_on_their_ledges() {
         let l = [Ledge { x0: 0.0, x1: 400.0, y: 40.0 }, Ledge { x0: 0.0, x1: 300.0, y: 300.0 }];
         let mut p = Pet::new(Who::Sonnet, 100.0, 7);
-        for _ in 0..60_000 { p.tick(0.033, &l, true); if !matches!(p.act, Act::Jump { .. }) { assert!(p.x >= 35.0 && p.x <= l[p.plat].x1 - 35.0) } }
+        for _ in 0..60_000 { p.tick(0.033, &l, true, false); if !matches!(p.act, Act::Jump { .. }) { assert!(p.x >= 35.0 && p.x <= l[p.plat].x1 - 35.0) } }
     }
 }

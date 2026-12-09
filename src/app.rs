@@ -6,10 +6,10 @@ use crossterm::{cursor, event::{self, *}, execute, terminal};
 use ratatui::{Terminal, backend::CrosstermBackend, buffer::Buffer, layout::{Position, Rect}, style::{Modifier, Style}, text::{Line, Span}, widgets::{Block, BorderType, Clear, Paragraph, Widget, Wrap}};
 use std::{collections::{HashMap, HashSet}, io::{BufRead, BufReader, Write, stdout}, os::unix::net::UnixStream, path::{Path, PathBuf}, process::{Command, Stdio}, sync::mpsc::{Receiver, TryRecvError, channel}, thread, time::{Duration, Instant}};
 
-const MENU: [(&str, &str); 23] = [("Tab", "next panel"), ("c", "focus Claude"), ("1-7", "layouts: development, agents, git, brain, focus, ambient, overnight"), ("z", "maximize / restore"),
-    ("x", "hide panel"), ("a", "add a panel beside this one"), ("A", "add a panel below this one"), ("w", "swap with next panel"), ("← →", "narrower / wider"), ("↑ ↓", "shorter / taller"),
-    ("d", "detach panel to its own window"), ("s", "save this layout"), ("m", "residents on / off"), ("r", "reduced motion on / off"), ("g", "pixel graphics on / off"),
-    ("R", "replay this session's events"), ("f", "find a file and mention it to Claude"), ("e", "find a file and open it in your editor"), ("p", "open another project in a new window"),
+const MENU: [(&str, &str); 29] = [("Tab", "next panel"), ("c", "focus Claude"), ("1-7", "layouts: development, agents, git, brain, focus, ambient, overnight"), ("z", "maximize / restore"),
+    ("x", "hide panel"), ("a", "add a panel beside this one"), ("A", "add a panel below this one"), ("T", "add a panel as a tab here"), ("[ ]", "previous / next tab"), ("w", "swap with next panel"), ("← →", "narrower / wider"), ("↑ ↓", "shorter / taller"),
+    ("d", "detach panel to its own window"), ("s", "save as the start layout"), ("S", "save the layout under a name"), ("L", "load a named layout"), ("m", "residents on / off"), ("r", "reduced motion on / off"), ("g", "pixel graphics on / off"),
+    ("b", "own background / terminal background"), ("R", "replay this session"), ("H", "replay an earlier session of this project"), ("f", "find a file and mention it to Claude"), ("e", "find a file and open it in your editor"), ("p", "open another project in a new window"),
     ("l", "prompt library"), ("n", "desktop notifications on / off"), ("q", "close window, session keeps running"), ("Q", "end the session")];
 
 const SHEET: Rgb = [36, 32, 28];
@@ -22,10 +22,12 @@ fn model_name(m: Option<&str>) -> String { m.map_or("no model yet".into(), |m| m
 fn ease(t: f32) -> f32 { let t = t.clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) }
 
 #[derive(PartialEq)]
-enum Mode { Normal, Menu, Add(bool), Replay(usize), Pick }
+enum Mode { Normal, Menu, Add(Place), Replay(usize), Pick }
+#[derive(Clone, Copy, PartialEq)]
+enum Place { Beside, Below, Tab }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Use { Mention, Edit, Project, Prompt, BrainNode, Skill }
+enum Use { Mention, Edit, Project, Prompt, BrainNode, Skill, SaveLayout, LoadLayout, History }
 /// A searchable list. `Skill` uses the typed text itself.
 struct Picker { kind: Use, title: &'static str, query: String, items: Vec<String>, sel: usize }
 impl Picker {
@@ -55,7 +57,7 @@ pub struct App {
     areas: Vec<(Kind, Rect)>, handles: Vec<Handle>, drag: Option<Handle>, nodes: Vec<(Rect, usize)>,
     pulses: Vec<Pulse>, seen: HashMap<String, f32>, touched: HashMap<String, (f32, bool)>,
     pets: Vec<Pet>, show_pets: bool, calm: bool, kitty: bool, cw: f32, ch: f32, now: f32,
-    sprites: HashMap<(Who, Pose), u32>, images: Vec<u32>, frames: HashMap<u32, (Rect, Vec<u8>)>, halos: Halos, n: u64, picker: Option<Picker>, brain: Brain, brain_was: Option<String>, pos: Vec<(f32, f32)>, view: (f32, f32, f32), layer: usize, hits: Vec<(Rect, usize)>, grab: Option<(u16, u16)>, exts: Vec<ext::Item>, notify: bool, seen_focus: bool,
+    sprites: HashMap<(Who, Pose), u32>, images: Vec<u32>, frames: HashMap<u32, (Rect, Vec<u8>)>, halos: Halos, n: u64, picker: Option<Picker>, events: Vec<Ev>, tape: Vec<Ev>, tape_name: String, play: bool, play_at: f32, own_bg: bool, house: Option<u32>, brain: Brain, brain_was: Option<String>, pos: Vec<(f32, f32)>, view: (f32, f32, f32), layer: usize, hits: Vec<(Rect, usize)>, grab: Option<(u16, u16)>, exts: Vec<ext::Item>, notify: bool, seen_focus: bool,
     note: (String, f32), detached: bool, quit: bool,
 }
 
@@ -65,6 +67,7 @@ fn remember(cwd: &Path) -> Result<()> {
     let v: Vec<String> = [me.clone()].into_iter().chain(recent().into_iter().filter(|r| *r != me)).take(40).collect();
     Ok(std::fs::write(server::state_dir()?.join("recent.txt"), v.join("\n"))?)
 }
+fn layouts() -> std::collections::BTreeMap<String, Node> { server::state_dir().ok().and_then(|d| std::fs::read(d.join("layouts.json")).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default() }
 fn prompts() -> Vec<String> { server::state_dir().ok().and_then(|d| std::fs::read_to_string(d.join("prompts.txt")).ok()).unwrap_or_default().lines().filter(|l| !l.trim().is_empty()).map(Into::into).collect() }
 fn config() -> Result<PathBuf> { Ok(server::state_dir()?.join("layout.json")) }
 
@@ -89,20 +92,41 @@ impl App {
             Use::Mention => ("Mention a file to Claude", self.brain.files.clone()), Use::Edit => ("Open a file", self.brain.files.clone()),
             Use::BrainNode => ("Find in Project Brain", self.brain.nodes.iter().skip(1).map(|n| n.path.clone()).collect()),
             Use::Project => ("Open a project in a new window", recent()), Use::Skill => ("New project skill: type a name", vec![]),
-            Use::Prompt => ("Prompt library", prompts()),
+            Use::Prompt => ("Prompt library", prompts()), Use::SaveLayout => ("Save layout: type a name", vec![]),
+            Use::LoadLayout => ("Load a layout", layouts().into_iter().map(|l| l.0).collect()), Use::History => ("Replay an earlier session", self.logs()),
         };
         self.picker = Some(Picker { kind, title, query: String::new(), items, sel: 0 }); self.mode = Mode::Pick;
     }
     fn picked(&mut self, p: Picker) {
-        let Some(t) = p.hits().get(p.sel).map(|s| s.to_string()).or((p.kind == Use::Skill).then(|| p.query.clone())) else { return };
+        let Some(t) = p.hits().get(p.sel).map(|s| s.to_string()).or(matches!(p.kind, Use::Skill | Use::SaveLayout).then(|| p.query.clone())) else { return };
         match p.kind {
             Use::Mention => self.insert(&if t.contains(' ') { format!("@\"{t}\" ") } else { format!("@{t} ") }), Use::Edit => { let f = self.cwd.join(t); self.edit(&f) }
             Use::BrainNode => if let Some(i) = self.brain.nodes.iter().position(|n| n.path == t) { self.sel.insert(Kind::Brain.title(), i); let side = |f: fn(&brain::Node) -> f32| { let v = self.brain.nodes.iter().map(f); (v.clone().fold(f32::MAX, f32::min) + v.fold(f32::MIN, f32::max)) / 2.0 };
                 self.view = (self.brain.nodes[i].x - side(|n| n.x), self.brain.nodes[i].y - side(|n| n.y), self.view.2.max(1.4)) },
             Use::Project => { let r = std::env::current_exe().and_then(|e| Command::new("kitty").arg(e).arg(&t).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()); if let Err(e) = r { self.say(&format!("could not open kitty: {e}")) } }
             Use::Prompt => self.insert(&t),
+            Use::SaveLayout => if !t.trim().is_empty() { let mut l = layouts(); l.insert(t.trim().into(), self.layout.clone()); let r = server::state_dir().and_then(|d| Ok(std::fs::write(d.join("layouts.json"), serde_json::to_vec_pretty(&l)?)?)); self.say(&r.map_or_else(|e| e.to_string(), |_| format!("saved layout {}", t.trim()))) },
+            Use::LoadLayout => if let Some(l) = layouts().remove(&t) { self.layout = l; self.max = None },
+            Use::History => { // names are local times; the file is found by its start second
+                let f = t.split_whitespace().last().unwrap_or("").to_owned();
+                let text = server::state_dir().ok().and_then(|d| std::fs::read_to_string(d.join(server::project_id(&self.cwd)).join(f)).ok()).unwrap_or_default();
+                self.tape = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+                self.tape_name = t.split("   ").next().unwrap_or("").into();
+                if !self.layout.has(Kind::Network) { if let Some(l) = layout::preset("agents") { self.layout = l } }
+                self.focus = Kind::Network; self.mode = Mode::Replay(self.tape.len());
+            }
             Use::Skill => match ext::new_skill(&self.cwd, t.trim()) { Ok(f) => { self.exts = ext::discover(&std::env::home_dir().unwrap_or_default(), &self.cwd); self.edit(&f) } Err(e) => self.say(&e) },
         }
+    }
+    fn logs(&self) -> Vec<String> {
+        let mut v: Vec<(u64, String)> = server::state_dir().ok().and_then(|d| std::fs::read_dir(d.join(server::project_id(&self.cwd))).ok()).into_iter().flatten().flatten().filter_map(|e| {
+            let f = e.file_name().to_string_lossy().into_owned();
+            let at: u64 = f.strip_prefix("events-")?.strip_suffix(".jsonl")?.parse().ok()?;
+            let n = std::fs::read_to_string(e.path()).ok()?.lines().count();
+            (n > 2).then(|| (at, format!("{} ago, {n} events   {f}", span(server::now_ms().saturating_sub(at * 1000)))))
+        }).collect();
+        v.sort_by_key(|x| std::cmp::Reverse(x.0));
+        v.into_iter().map(|x| x.1).collect()
     }
     fn edges_on(&self, link: Link) -> bool { match self.layer { 0 => true, 1 => link == Link::Import, 2 => link == Link::Mention, _ => link == Link::Tests } }
 
@@ -119,6 +143,8 @@ impl App {
     fn fit_claude(&mut self) { if let Some(r) = self.area(Kind::Claude) { self.send(ToServer::Resize(r.width, r.height)) } }
 
     fn event(&mut self, e: Ev) {
+        if self.events.len() > 25_000 { self.events.drain(..5_000); }
+        self.events.push(e.clone());
         for fx in self.state.apply(&e) {
             if !self.live { continue }
             let act = match fx {
@@ -164,8 +190,9 @@ impl App {
             KeyCode::Char(c @ '1'..='7') => { if let Some(l) = layout::preset(layout::PRESETS[c as usize - '1' as usize]) { self.layout = l; self.max = None } }
             KeyCode::Char('z') => self.max = if self.max.is_some() { None } else { Some(f) },
             KeyCode::Char('x') => if self.areas.len() > 1 { self.layout.remove(f); self.max = None },
-            KeyCode::Char('a') => self.mode = Mode::Add(true),
-            KeyCode::Char('A') => self.mode = Mode::Add(false),
+            KeyCode::Char('a') => self.mode = Mode::Add(Place::Beside), KeyCode::Char('T') => self.mode = Mode::Add(Place::Tab),
+            KeyCode::Char(c @ ('[' | ']')) => { let t = self.layout.tabs(f); if let Some(i) = t.iter().position(|k| *k == f) { let n = t[(i + if c == ']' { 1 } else { t.len() - 1 }) % t.len()]; self.layout.show(n); self.focus = n; self.max = self.max.map(|_| n) } }
+            KeyCode::Char('A') => self.mode = Mode::Add(Place::Below),
             KeyCode::Char('w') => self.layout.swap(f, next),
             KeyCode::Left | KeyCode::Right => { self.layout.grow(f, true, if k.code == KeyCode::Right { 0.04 } else { -0.04 }); self.mode = Mode::Menu }
             KeyCode::Up | KeyCode::Down => { self.layout.grow(f, false, if k.code == KeyCode::Down { 0.05 } else { -0.05 }); self.mode = Mode::Menu }
@@ -177,7 +204,9 @@ impl App {
             KeyCode::Char('m') => self.show_pets = !self.show_pets,
             KeyCode::Char('r') => { self.calm = !self.calm; self.say(if self.calm { "reduced motion on" } else { "reduced motion off" }) }
             KeyCode::Char('g') => self.kitty = !self.kitty,
-            KeyCode::Char('R') => self.mode = Mode::Replay(self.state.timeline.len()),
+            KeyCode::Char('S') => self.open_picker(Use::SaveLayout), KeyCode::Char('L') => self.open_picker(Use::LoadLayout), KeyCode::Char('H') => self.open_picker(Use::History),
+            KeyCode::Char('b') => { self.own_bg = !self.own_bg; let _ = write!(stdout(), "{}", if self.own_bg { "\x1b]11;#1b1916\x1b\\" } else { "\x1b]111\x1b\\" }); }
+            KeyCode::Char('R') => { self.tape = self.events.clone(); self.tape_name = "this session".into(); self.mode = Mode::Replay(self.tape.len()) }
             KeyCode::Char('f') => self.open_picker(Use::Mention), KeyCode::Char('e') => self.open_picker(Use::Edit), KeyCode::Char('p') => self.open_picker(Use::Project), KeyCode::Char('l') => self.open_picker(Use::Prompt),
             KeyCode::Char('n') => { self.notify = !self.notify; self.say(if self.notify { "notifications on" } else { "notifications off" }) }
             KeyCode::Char('q') => self.quit = true,
@@ -192,8 +221,8 @@ impl App {
                 let leader = k.modifiers.contains(KeyModifiers::CONTROL) && matches!(k.code, KeyCode::Char(' '));
                 match self.mode {
                     Mode::Menu => return if leader { self.mode = Mode::Normal } else { self.command(k) },
-                    Mode::Add(h) => { if let KeyCode::Char(c @ '0'..='9') = k.code { let new = Kind::ALL[c as usize - '0' as usize]; if !self.layout.has(new) { self.layout.split(self.focus, new, h); self.focus = new } } return self.mode = Mode::Normal }
-                    Mode::Replay(n) => return self.mode = match k.code { KeyCode::Left => Mode::Replay(n.saturating_sub(1)), KeyCode::Right => Mode::Replay((n + 1).min(self.state.timeline.len())), KeyCode::Home => Mode::Replay(0), _ => Mode::Normal },
+                    Mode::Add(h) => { if let KeyCode::Char(c @ '0'..='9') = k.code { let new = Kind::ALL[c as usize - '0' as usize]; if !self.layout.has(new) { if h == Place::Tab { self.layout.stack(self.focus, new); } else { self.layout.split(self.focus, new, h == Place::Beside); } } self.layout.show(new); self.focus = new; } return self.mode = Mode::Normal }
+                    Mode::Replay(n) => return self.mode = match k.code { KeyCode::Left => Mode::Replay(n.saturating_sub(1)), KeyCode::Right => Mode::Replay((n + 1).min(self.tape.len())), KeyCode::Home => Mode::Replay(0), KeyCode::End => Mode::Replay(self.tape.len()), KeyCode::Char(' ') => { self.play = !self.play; Mode::Replay(if n == self.tape.len() { 0 } else { n }) } _ => { self.play = false; Mode::Normal } },
                     Mode::Pick => {
                         let Some(mut p) = self.picker.take() else { return self.mode = Mode::Normal };
                         let n = p.hits().len();
@@ -230,7 +259,7 @@ impl App {
             Event::Mouse(m) => self.mouse(m),
             Event::FocusGained => { self.seen_focus = true; self.fit_claude() }
             Event::FocusLost => self.seen_focus = false,
-            Event::Resize(..) => { self.frames.clear(); for p in &mut self.pets { p.shown = None } } // the resize clears the screen, images included
+            Event::Resize(..) => { self.frames.clear(); for p in &mut self.pets { p.shown = None } self.house = None } // the resize clears the screen, images included
             _ => {}
         }
     }
@@ -252,8 +281,13 @@ impl App {
         } }
         if let MouseEventKind::Down(_) = m.kind {
             if let Some(p) = self.pets.iter_mut().find(|p| self.show_pets && (p.x / self.cw - m.column as f32).abs() < 3.0 && (p.y / self.ch - m.row as f32 - 0.5).abs() < 1.2) { return p.set(Act::Wave, 2.5) }
-            if let Some(h) = self.handles.iter().find(|h| h.at.contains(at)) { return self.drag = Some(h.clone()) }
-            if let Some(a) = self.areas.iter().find(|a| a.1.contains(at)) { self.focus = a.0 }
+            let on_tab = self.areas.iter().any(|a| a.1.y == m.row && a.1.contains(at) && self.layout.tabs(a.0).len() > 1 && m.column > a.1.x + 1 && m.column < a.1.x + 44);
+            if let Some(h) = self.handles.iter().find(|h| h.at.contains(at) && !on_tab) { return self.drag = Some(h.clone()) }
+            if let Some(a) = self.areas.iter().find(|a| a.1.contains(at)).copied() {
+                self.focus = a.0;
+                let (t, mut x) = (self.layout.tabs(a.0), a.1.x + 2); // same widths as the title text
+                if t.len() > 1 && m.row == a.1.y && self.max.is_none() { for k in t { let w = k.title().chars().count() as u16 + (k == a.0) as u16; if (x..x + w + 1).contains(&m.column) { self.layout.show(k); return self.focus = k } x += w + 2 } }
+            }
             if let Some(n) = self.nodes.iter().find(|n| n.0.contains(at)) { self.sel.insert(Kind::Network.title(), n.1); }
             if let (Kind::Git, Some(r)) = (self.focus, self.area(Kind::Git)) && r.contains(at) { let i = (m.row - r.y) as usize + self.git_top(r) ; if i > 0 { self.sel.insert(Kind::Git.title(), (i - 1).min(self.repo.commits.len().saturating_sub(1))); self.load_diff() } }
         }
@@ -332,12 +366,13 @@ impl App {
                 let t0 = self.state.timeline.first().map_or(0, |e| e.ts);
                 for e in self.state.timeline.iter().rev().skip(sel).take(r.height as usize) {
                     let c = match e.kind.as_str() { "PermissionRequest" => GOLD, "PostToolUseFailure" | "StopFailure" => ROSE, "SubagentStart" | "SubagentStop" => SKY, "Stop" | "TaskCompleted" => SAGE, "UserPromptSubmit" => CLAY, _ => SAND };
-                    let what = e.text.clone().or_else(|| e.path.clone()).unwrap_or_default();
+                    let what = e.text.clone().or_else(|| e.path.as_ref().map(|p| p.strip_prefix(&*self.cwd.to_string_lossy()).unwrap_or(p).trim_start_matches('/').to_owned())).unwrap_or_default();
                     v.push(Line::from(vec![s(format!("{:>7} ", span(e.ts - t0)), DIM), s(format!("{} ", e.tool.clone().filter(|_| e.kind.contains("Tool")).unwrap_or(e.kind.clone())), c), s(cut(&what, w.saturating_sub(24)), CREAM)]));
                 }
             }
             Kind::Tasks => {
                 if self.state.tasks.is_empty() { v.push(Line::from(s("Claude has not created tasks in this session.".into(), DIM))) }
+                if !self.state.checks.is_empty() { let now = server::now_ms(); for c in self.state.checks.iter().rev().take(6) { v.push(Line::from(vec![{ let (t, col) = match c.ok { Some(true) => ("✓ passed ", SAGE), Some(false) => ("✗ failed ", ROSE), None => ("· ran ", SAND) }; s(t.into(), col) }, s(format!("{} ", c.name), CREAM), s(ago((now.saturating_sub(c.ts) / 1000) as i64), DIM)])) } v.push(Line::default()) }
                 for t in &self.state.tasks { v.push(Line::from(vec![s(if t.done { "✓ ".into() } else { "○ ".into() }, if t.done { SAGE } else { CLAY }), s(cut(&t.title, w.saturating_sub(2)), if t.done { DIM } else { CREAM })])) }
             }
             Kind::Diff => {
@@ -572,6 +607,7 @@ impl App {
         let a = self.state.active();
         if a > 0 { left.push(format!("{a} working")) }
         if let Some(c) = self.exited { left = vec![format!("Claude has exited{}. Ctrl+Space then q closes this window.", c.map_or(String::new(), |c| format!(" (code {c})")))] }
+        if let Mode::Replay(_) = self.mode { left = vec![format!("Replay of {}: ←/→ step, Home/End jump, space plays, Esc ends", self.tape_name)] }
         if self.now < self.note.1 { left = vec![self.note.0.clone()] }
         let hint = if self.focus == Kind::Claude { "typing goes to Claude   Ctrl+Space menu " } else { "arrows select   Esc Claude   Ctrl+Space menu " };
         buf.set_string(1, y, cut(&left.join("   "), (r.width as usize).saturating_sub(hint.len() + 3)), Style::new().fg(cell(SAND)));
@@ -585,12 +621,12 @@ impl App {
         self.relayout(size);
         self.header(buf, size.width);
         let overlay = !matches!(self.mode, Mode::Normal | Mode::Replay(_));
-        let replay = if let Mode::Replay(n) = self.mode { let mut s = State::default(); for e in &self.state.timeline[..n.min(self.state.timeline.len())] { s.apply(e); } Some((n, s)) } else { None };
+        let replay = if let Mode::Replay(n) = self.mode { let mut s = State::default(); for e in &self.tape[..n.min(self.tape.len())] { s.apply(e); } Some((n, s)) } else { None };
         for a in &self.state.agents { let t = if self.live && !self.calm { self.now } else { -9.0 }; self.seen.entry(a.id.clone()).or_insert(t); }
         let (mut cur, mut used) = (None, vec![]);
         for (k, r) in self.areas.clone() {
             let on = k == self.focus;
-            let title = match (&replay, k) { (Some((n, s)), Kind::Network) => format!(" Agents · REPLAY {n}/{} ({}) ←/→ ", self.state.timeline.len(), s.active()), _ => format!(" {} ", k.title()) };
+            let title = match (&replay, k) { (Some((n, s)), Kind::Network) => format!(" Agents · REPLAY {n}/{} · {} working ", self.tape.len(), s.active()), _ => { let t = self.layout.tabs(k); if t.len() > 1 && self.max.is_none() { format!(" {} ", t.iter().map(|x| if *x == k { format!("▸{}", x.title()) } else { x.title().into() }).collect::<Vec<_>>().join("  ")) } else { format!(" {} ", k.title()) } } };
             Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(cell(if on { CLAY } else { LINE }))).title(Span::styled(title, Style::new().fg(cell(if on { CREAM } else { SAND })))).render(r, buf);
             let inner = Rect::new(r.x + 1, r.y + 1, r.width - 2, r.height - 2);
             match k {
@@ -635,7 +671,7 @@ impl App {
             Clear.render(r, buf);
             return Paragraph::new(v).style(Style::new().bg(cell(SHEET))).block(Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(cell(CLAY))).title(format!(" {} ", p.title))).render(r, buf);
         }
-        let rows: Vec<(String, String)> = if let Mode::Add(_) = self.mode { Kind::ALL.iter().enumerate().map(|(i, k)| (i.to_string(), format!("{}{}", k.title(), if self.layout.has(*k) { "  (already open)" } else { "" }))).collect() } else { MENU.iter().map(|m| (m.0.into(), m.1.into())).collect() };
+        let rows: Vec<(String, String)> = if let Mode::Add(_) = self.mode { Kind::ALL.iter().enumerate().map(|(i, k)| (i.to_string(), format!("{}{}", k.title(), if self.layout.has(*k) { "  (open)" } else { "" }))).collect() } else { MENU.iter().map(|m| (m.0.into(), m.1.into())).collect() };
         let (w, h) = (76.min(size.width), (rows.len() as u16 + 2).min(size.height));
         let r = Rect::new((size.width - w) / 2, (size.height - h) / 2, w, h);
         Clear.render(r, buf);
@@ -645,6 +681,25 @@ impl App {
 
     /// Residents walk along panel tops, never on a ledge whose space above belongs to Claude's terminal.
     fn pets_out(&mut self, gfx: &mut Vec<u8>) {
+        let show = self.show_pets && !self.detached && self.kitty;
+        let lit = self.state.agents.iter().skip(1).any(|a| matches!(a.st, St::Running | St::Waiting));
+        let key = if lit && !self.calm { 1 + (self.now * 1.2) as u32 % 4 } else { lit as u32 };
+        let want = show.then_some(900 + key);
+        if want != self.house {
+            if let Some(o) = self.house { let _ = write!(gfx, "\x1b_Ga=d,d=I,q=2,i={o}\x1b\\"); }
+            if let Some(id) = want {
+                let (w, h) = (mascot::W as f32 * mascot::SCALE, mascot::H as f32 * mascot::SCALE);
+                if let Some(mut cv) = Canvas::new(Rect::new(0, 0, 1, 1), w, h, true) {
+                    cv.sprite(&mascot::house(lit, key as u8), 0.0, 0.0, mascot::SCALE, 1.0);
+                    let (l, t) = ((self.door() - w / 2.0).max(0.0), (3.45 * self.ch - h + 2.0).max(0.0));
+                    let (cx, cy) = ((l / self.cw) as u32, (t / self.ch) as u32);
+                    self.n += 1;
+                    let _ = write!(gfx, "\x1b[{};{}H", cy + 1, cx + 1);
+                    transmit(gfx, &cv.pm, id, self.n, &format!("T,C=1,z=-1073741828,p=1,X={},Y={}", (l - cx as f32 * self.cw) as u32, (t - cy as f32 * self.ch) as u32));
+                }
+            }
+            self.house = want;
+        }
         let half = mascot::W as f32 * mascot::SCALE / 2.0;
         let hide = !self.show_pets || self.detached;
         for i in 0..self.pets.len() {
@@ -667,6 +722,7 @@ impl App {
             self.pets[i].shown = Some(id);
         }
     }
+    fn door(&self) -> f32 { self.areas.iter().map(|a| a.1.right()).max().unwrap_or(0) as f32 * self.cw - mascot::W as f32 * mascot::SCALE * 0.5 - 12.0 }
     fn ledges(&self) -> Vec<Ledge> {
         let cl = self.areas.iter().find(|a| a.0 == Kind::Claude).map(|a| a.1);
 let right = self.areas.iter().map(|a| a.1.right()).max().unwrap_or(0) as f32 * self.cw;
@@ -694,7 +750,7 @@ pub fn run(cwd: PathBuf, sock: &Path, panel: Option<Kind>, start: Option<Node>) 
     let mut app = App { sock: conn, demo: false, vt: vt100::Parser::new_with_callbacks(server::nz(30), server::nz(100), 5000, Copy::default()), live: false, exited: None, state: State::default(), repo: Repo::default(), known: HashSet::new(), born: HashMap::new(),
         diff: Default::default(), layout, max: None, focus: panel.unwrap_or(Kind::Claude), mode: Mode::Normal, sel: HashMap::new(), areas: vec![], handles: vec![], drag: None, nodes: vec![], pulses: vec![], seen: HashMap::new(),
         touched: HashMap::new(), pets, show_pets: true, calm: std::env::var_os("CLAUDARIUM_REDUCED_MOTION").is_some(), kitty, cw: 10.0, ch: 20.0, now: 0.0, sprites: HashMap::new(), images: vec![], frames: HashMap::new(), halos: HashMap::new(), n: 0,
-        picker: None, brain: Brain::default(), brain_was: None, pos: vec![], view: (0.0, 0.0, 1.0), layer: 0, hits: vec![], grab: None, exts: ext::discover(&std::env::home_dir().unwrap_or_default(), &cwd), notify: true, seen_focus: true,
+        picker: None, events: vec![], tape: vec![], tape_name: String::new(), play: false, play_at: 0.0, own_bg: true, house: None, brain: Brain::default(), brain_was: None, pos: vec![], view: (0.0, 0.0, 1.0), layer: 0, hits: vec![], grab: None, exts: ext::discover(&std::env::home_dir().unwrap_or_default(), &cwd), notify: true, seen_focus: true,
         note: Default::default(), detached: panel.is_some(), quit: false, cwd: cwd.clone() };
     sweep();
     let _ = remember(&cwd);
@@ -715,6 +771,7 @@ pub fn run(cwd: PathBuf, sock: &Path, panel: Option<Kind>, start: Option<Node>) 
 }
 
 fn main_loop(app: &mut App, t: &mut Terminal<CrosstermBackend<std::io::Stdout>>, rx: &Receiver<ToClient>, repo: &Receiver<Repo>, graph: &Receiver<Brain>) -> Result<()> {
+    let hour = Command::new("date").arg("+%H").output().ok().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<f32>().ok()).unwrap_or(12.0);
     let (t0, mut last, mut fit) = (Instant::now(), Instant::now(), None);
     while !app.quit {
         app.now = t0.elapsed().as_secs_f32();
@@ -750,15 +807,17 @@ fn main_loop(app: &mut App, t: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
         for (p, n) in app.pos.iter_mut().zip(&app.brain.nodes) { let d = (n.x - p.0, n.y - p.1); if d.0.abs() + d.1.abs() > 0.4 { p.0 += d.0 * k; p.1 += d.1 * k; gliding = true } else { *p = (n.x, n.y) } }
         let gliding = gliding && app.area(Kind::Brain).is_some();
         if let Ok(s) = terminal::window_size() && s.width > 0 && s.columns > 0 { app.cw = s.width as f32 / s.columns as f32; app.ch = s.height as f32 / s.rows as f32 }
+        if let Mode::Replay(n) = app.mode { if app.play && app.now - app.play_at > 0.35 { app.play_at = app.now; if n < app.tape.len() { app.mode = Mode::Replay(n + 1) } else { app.play = false } } }
         let now = app.now; app.pulses.retain(|p| now - p.at < 5.5);
         let dt = last.elapsed().as_secs_f32().min(0.2); last = Instant::now();
+        let night = (hour + app.now / 3600.0) % 24.0 < 6.0;
         let (l, quiet) = (app.ledges(), app.state.active() == 0);
         if !app.calm {
-            mascot::guests(&mut app.pets, &app.state.agents);
+            let door = app.door(); mascot::guests(&mut app.pets, &app.state.agents, door);
             for p in app.pets.iter().filter(|p| p.home()) { if let Some(id) = p.shown { let _ = write!(stdout(), "\x1b_Ga=d,d=i,q=2,i={id},p={}\x1b\\", p.id); } }
             app.pets.retain(|p| !p.home());
         }
-        if !app.calm { for p in &mut app.pets { p.tick(dt, &l, quiet) } mascot::meet(&mut app.pets) } else if let Some(l) = l.first() { for p in &mut app.pets { p.y = l.y; p.plat = 0; p.act = Act::Sit } }
+        if !app.calm { for p in &mut app.pets { p.tick(dt, &l, quiet, night) } mascot::meet(&mut app.pets) } else if let Some(l) = l.first() { for p in &mut app.pets { p.y = l.y; p.plat = 0; p.act = Act::Sit } }
 
         let mut gfx = vec![];
         write!(stdout(), "\x1b[?2026h")?;

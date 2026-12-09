@@ -38,6 +38,10 @@ pub struct Agent {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Fx { Delegate(String), Result(String), File { path: String, write: bool }, Prompt, Finished, Failed, NeedsYou }
 
+/// A test, build or lint command Claude ran. `ok` is None when a pipe or a later command hides the exit code.
+#[derive(Clone, Debug)]
+pub struct Check { pub name: String, pub ok: Option<bool>, pub ts: u64 }
+
 #[derive(Clone, Debug)]
 pub struct Task { pub id: String, pub title: String, pub done: bool }
 
@@ -45,6 +49,7 @@ pub struct Task { pub id: String, pub title: String, pub done: bool }
 pub struct State {
     pub agents: Vec<Agent>,
     pub tasks: Vec<Task>,
+    pub checks: Vec<Check>,
     pub status: serde_json::Value,
     pub timeline: Vec<Ev>,
     /// Agent tool calls by tool id: who called, and the description.
@@ -55,7 +60,7 @@ impl Default for State {
     fn default() -> Self {
         let root = Agent { id: String::new(), parent: None, title: "Claude".into(), kind: "main session".into(), model: None, st: St::Idle,
             start: 0, end: None, doing: String::new(), result: None, log: vec![], files: vec![], at: None };
-        State { agents: vec![root], tasks: vec![], status: Default::default(), timeline: vec![], calls: HashMap::new() }
+        State { agents: vec![root], tasks: vec![], checks: vec![], status: Default::default(), timeline: vec![], calls: HashMap::new() }
     }
 }
 
@@ -94,6 +99,7 @@ impl State {
         if self.agents[i].start == 0 { self.agents[i].start = e.ts }
         let tool = e.tool.clone().unwrap_or_default();
         let what = e.text.clone().or_else(|| e.path.as_ref().map(|p| p.rsplit('/').next().unwrap_or(p).to_owned())).unwrap_or_default();
+        if let (Some(c), true) = (&e.check, e.kind.starts_with("PostToolUse")) { self.checks.push(Check { name: c.trim_start_matches('?').into(), ok: (!c.starts_with('?')).then_some(e.kind == "PostToolUse"), ts: e.ts }) }
         let a = &mut self.agents[i];
         match e.kind.as_str() {
             "SessionStart" => { a.st = St::Idle; if e.model.is_some() { a.model = e.model.clone() } }

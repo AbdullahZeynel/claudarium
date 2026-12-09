@@ -28,6 +28,9 @@ pub struct Ev {
     /// Agent a finished Agent tool call reports, used to link a call to its agent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub child: Option<String>,
+    /// Set for shell commands that run tests, builds or linters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
     /// Numbers from statusLine, only the fields Claude Code supplied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<Value>,
@@ -66,6 +69,17 @@ pub fn brief(s: &str, max: usize) -> String {
     if one.chars().count() <= max { one } else { one.chars().take(max - 1).chain(['…']).collect() }
 }
 
+/// The test, build or lint command inside a shell line, if there is one. A leading `?` means its exit code is hidden.
+pub fn check_of(cmd: &str) -> Option<String> {
+    const KNOWN: [&str; 26] = ["cargo test", "cargo build", "cargo check", "cargo clippy", "npm test", "npm run test", "npm run build", "npm run lint", "npm run check", "pnpm test", "pnpm build", "yarn test", "pytest",
+        "python -m unittest", "python3 -m unittest", "go test", "go build", "go vet", "flutter test", "flutter analyze", "dart test", "make test", "npx tsc", "npx playwright test", "npx vitest", "ruff check"];
+    let part = cmd.split(['\n', ';', '&', '|']).map(str::trim).find(|c| KNOWN.iter().any(|k| c.strip_prefix(*k).is_some_and(|r| r.is_empty() || r.starts_with(' '))))?;
+    let name = KNOWN.iter().find(|k| part.starts_with(**k))?;
+    let rest = &cmd[cmd.find(part)? + part.len()..];
+    // The exit code is the check's own only if nothing but `&& ...` or a redirect follows it.
+    Some(format!("{}{name}", if rest.contains(['|', ';', '\n']) { "?" } else { "" }))
+}
+
 /// Turn a hook payload into an event. Returns None for payloads without an event name.
 pub fn from_hook(v: &Value) -> Option<Ev> {
     let s = |k: &str| v[k].as_str().map(str::to_owned);
@@ -89,6 +103,7 @@ pub fn from_hook(v: &Value) -> Option<Ev> {
         tool_id: s("tool_use_id").or_else(|| s("task_id")),
         path: ["file_path", "notebook_path", "path"].iter().find_map(|k| inp[*k].as_str()).map(str::to_owned),
         model: s("model"),
+        check: (v["tool_name"] == "Bash").then(|| inp["command"].as_str().and_then(check_of)).flatten(),
         child: v["tool_response"]["agentId"].as_str().map(str::to_owned),
         text,
         kind,
@@ -110,6 +125,14 @@ mod tests {
         assert_eq!(start.agent, done.child);
         assert_eq!(done.text.as_deref(), Some("Say hi"));
         assert!(evs.iter().any(|e| e.kind == "PermissionRequest" && e.path.as_deref() == Some("/nonexistent.txt")));
+    }
+
+    #[test]
+    fn checks() {
+        assert_eq!(check_of("cd x && cargo test --all 2>&1 | tail").as_deref(), Some("?cargo test"));
+        assert_eq!(check_of("cd x && cargo test --all 2>&1").as_deref(), Some("cargo test"));
+        assert_eq!(check_of("echo cargo test"), None);
+        assert_eq!(check_of("cargo tester"), None);
     }
 
     #[test]

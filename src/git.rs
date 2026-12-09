@@ -80,12 +80,13 @@ pub fn watch(cwd: PathBuf) -> Receiver<Repo> {
     thread::spawn(move || {
         let mut last = None;
         loop {
+            let t = std::time::Instant::now();
             let r = read(&cwd);
             if last.as_ref() != Some(&r) {
                 if tx.send(r.clone()).is_err() { return }
                 last = Some(r);
             }
-            thread::sleep(Duration::from_millis(2000));
+            thread::sleep(Duration::from_secs(2).max(t.elapsed() * 20)); // stays cheap on huge repositories
         }
     });
     rx

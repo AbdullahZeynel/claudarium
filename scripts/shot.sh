@@ -4,7 +4,7 @@
 #   DEMO=1 scripts/shot.sh OUT.png SECONDS DIR                demo events, labelled as such
 #   KEYS="ctrl+space 2" types keys two seconds before the picture
 set -euo pipefail
-while [[ "${1:-}" =~ ^(DEMO|MANY|CPU|KEYS|RAW|FONT|PROFILE)= ]]; do export "$1"; shift; done   # settings may also come first as arguments
+while [[ "${1:-}" =~ ^(DEMO|MANY|CPU|KEYS|RAW|CONF|FONT|PROFILE)= ]]; do export "$1"; shift; done   # settings may also come first as arguments
 case " $* " in *" --dangerously"*|*" --permission-mode"*|*" --allow-dangerously"*) echo "refused: no permission flags here"; exit 1 ;; esac
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; OUT="$(realpath -m "$1")"; SECS="$2"; shift 2
 B="$ROOT/target/${PROFILE:-debug}/claudarium"; T="$(mktemp -d)"; DIR="${*: -1}"
@@ -22,7 +22,7 @@ trap 'kill $K $S 2>/dev/null; kill -TERM -- "-$PG" 2>/dev/null; [ -n "${DEMO:-}"
 export WAYLAND_DISPLAY="$(jq -r .wl_socket <<<"$I")"; K=""; S=""
 sleep 1.5
 if [ -n "${DEMO:-}" ]; then "$B" serve-program "$DIR" -- env PROFILE="${PROFILE:-debug}" MANY="${MANY:-}" "$ROOT/tests/demo.sh" & S=$!; sleep 0.5; fi
-kitty --config NONE -o font_family="JetBrainsMono Nerd Font" -o font_size="${FONT:-11}" -o allow_remote_control=socket-only --listen-on "unix:$T/k" "$B" "$@" > "$T/k.log" 2>&1 & K=$!
+kitty --config "${CONF:-NONE}" -o font_family="JetBrainsMono Nerd Font" -o font_size="${FONT:-11}" -o allow_remote_control=socket-only --listen-on "unix:$T/k" "$B" "$@" > "$T/k.log" 2>&1 & K=$!
 sleep "$SECS"
 for k in ${KEYS:-}; do kitten @ --to "unix:$T/k" send-key "$k"; sleep 0.3; done
 [ -n "${RAW:-}" ] && { kitten @ --to "unix:$T/k" send-text "$RAW"; sleep 1; }   # escape sequences, e.g. mouse reports

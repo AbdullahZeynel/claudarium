@@ -19,7 +19,8 @@ impl Kind {
 #[serde(rename_all = "lowercase")]
 pub enum Node { Panel(Kind), /// Side by side.
     Row(Vec<(f32, Node)>), /// Stacked.
-    Col(Vec<(f32, Node)>) }
+    Col(Vec<(f32, Node)>), /// Panels sharing one place; the number is the one shown.
+    Tabs(Vec<Kind>, usize) }
 use Node::*;
 
 /// A draggable border: path to the split, index of the child before it, and where it is.
@@ -28,7 +29,7 @@ pub struct Handle { pub path: Vec<usize>, pub i: usize, pub at: Rect, pub horizo
 
 impl Node {
     pub fn place(&self, r: Rect, path: &mut Vec<usize>, out: &mut Vec<(Kind, Rect)>, handles: &mut Vec<Handle>) {
-        let (kids, horizontal) = match self { Panel(k) => { if r.width > 2 && r.height > 2 { out.push((*k, r)) } return } Row(c) => (c, true), Col(c) => (c, false) };
+        let (kids, horizontal) = match self { Panel(k) => { if r.width > 2 && r.height > 2 { out.push((*k, r)) } return } Tabs(t, i) => { if let Some(k) = t.get(*i).filter(|_| r.width > 2 && r.height > 2) { out.push((*k, r)) } return } Row(c) => (c, true), Col(c) => (c, false) };
         let total: f32 = kids.iter().map(|k| k.0).sum();
         let len = if horizontal { r.width } else { r.height };
         let (mut acc, mut pos) = (0.0, 0);
@@ -46,7 +47,7 @@ impl Node {
             pos = end;
         }
     }
-    fn kids(&mut self) -> Option<&mut Vec<(f32, Node)>> { match self { Panel(_) => None, Row(c) | Col(c) => Some(c) } }
+    fn kids(&mut self) -> Option<&mut Vec<(f32, Node)>> { match self { Panel(_) | Tabs(..) => None, Row(c) | Col(c) => Some(c) } }
     /// Move the border after child `i` so it sits at `frac` of the split.
     pub fn drag(&mut self, path: &[usize], i: usize, frac: f32) {
         if let Some((p, rest)) = path.split_first() { if let Some(n) = self.kids().and_then(|k| k.get_mut(*p)) { n.1.drag(rest, i, frac) } return }
@@ -67,21 +68,30 @@ impl Node {
         }
         false
     }
-    pub fn has(&self, kind: Kind) -> bool { match self { Panel(k) => *k == kind, Row(c) | Col(c) => c.iter().any(|x| x.1.has(kind)) } }
+    pub fn has(&self, kind: Kind) -> bool { match self { Panel(k) => *k == kind, Tabs(t, _) => t.contains(&kind), Row(c) | Col(c) => c.iter().any(|x| x.1.has(kind)) } }
     pub fn remove(&mut self, kind: Kind) {
+        if let Tabs(t, i) = self { t.retain(|k| *k != kind); *i = 0; if t.len() == 1 { *self = Panel(t[0]) } return }
         let Some(k) = self.kids() else { return };
         k.retain(|x| x.1 != Panel(kind));
         for x in k.iter_mut() { x.1.remove(kind) }
         k.retain(|x| !matches!(&x.1, Row(c) | Col(c) if c.is_empty()));
         if k.len() == 1 { *self = k.remove(0).1 }
     }
+    /// Add a panel as a tab behind the same title bar.
+    pub fn stack(&mut self, at: Kind, new: Kind) -> bool {
+        match self { Panel(k) if *k == at => { *self = Tabs(vec![at, new], 1); true } Tabs(t, i) if t.contains(&at) => { t.push(new); *i = t.len() - 1; true }
+            Panel(_) | Tabs(..) => false, Row(c) | Col(c) => c.iter_mut().any(|x| x.1.stack(at, new)) }
+    }
+    /// Show a tab, or find the tabs a panel belongs to.
+    pub fn show(&mut self, kind: Kind) { match self { Tabs(t, i) => if let Some(n) = t.iter().position(|k| *k == kind) { *i = n }, Panel(_) => {} Row(c) | Col(c) => c.iter_mut().for_each(|x| x.1.show(kind)) } }
+    pub fn tabs(&self, kind: Kind) -> Vec<Kind> { match self { Tabs(t, _) if t.contains(&kind) => t.clone(), Panel(_) | Tabs(..) => vec![], Row(c) | Col(c) => c.iter().map(|x| x.1.tabs(kind)).find(|t| !t.is_empty()).unwrap_or_default() } }
     /// Put a panel beside another one.
     pub fn split(&mut self, at: Kind, new: Kind, horizontal: bool) -> bool {
-        if *self == Panel(at) { let kids = vec![(1.0, Panel(at)), (1.0, Panel(new))]; *self = if horizontal { Row(kids) } else { Col(kids) }; return true }
+        if *self == Panel(at) || matches!(self, Tabs(t, _) if t.contains(&at)) { let kids = vec![(1.0, self.clone()), (1.0, Panel(new))]; *self = if horizontal { Row(kids) } else { Col(kids) }; return true }
         self.kids().is_some_and(|k| k.iter_mut().any(|x| x.1.split(at, new, horizontal)))
     }
     pub fn swap(&mut self, a: Kind, b: Kind) {
-        match self { Panel(k) if *k == a => *k = b, Panel(k) if *k == b => *k = a, Panel(_) => {} Row(c) | Col(c) => c.iter_mut().for_each(|x| x.1.swap(a, b)) }
+        match self { Panel(k) if *k == a => *k = b, Panel(k) if *k == b => *k = a, Panel(_) => {} Tabs(t, _) => for k in t { if *k == a { *k = b } else if *k == b { *k = a } }, Row(c) | Col(c) => c.iter_mut().for_each(|x| x.1.swap(a, b)) }
     }
 }
 
@@ -91,7 +101,7 @@ pub fn preset(name: &str) -> Option<Node> {
     use Kind::*;
     let p = |w: f32, k: Kind| (w, Panel(k));
     Some(match name {
-        "development" => Row(vec![(0.29, Col(vec![p(0.52, Network), p(0.48, Git)])), p(0.47, Claude), (0.24, Col(vec![p(0.4, Workspace), p(0.34, Inspector), p(0.26, Tasks)]))]),
+        "development" => Row(vec![(0.29, Col(vec![p(0.52, Network), p(0.48, Git)])), p(0.47, Claude), (0.24, Col(vec![p(0.4, Workspace), (0.60, Tabs(vec![Inspector, Tasks, Timeline, Extensions], 0))]))]),
         "agents" => Row(vec![p(0.64, Network), (0.36, Col(vec![p(0.5, Inspector), p(0.5, Claude)]))]),
         "git" => Row(vec![p(0.42, Git), p(0.58, Diff)]),
         "brain" => Row(vec![p(0.62, Brain), (0.38, Col(vec![p(0.62, Claude), p(0.38, Inspector)]))]),
@@ -112,6 +122,13 @@ mod tests {
             preset(name).unwrap().place(Rect::new(0, 0, w, h), &mut vec![], &mut out, &mut hs);
             assert_eq!(out.iter().map(|o| o.1.area()).sum::<u32>(), w as u32 * h as u32, "{name} {w}x{h}");
         } }
+    }
+    #[test]
+    fn tabs_work() {
+        let mut n = Panel(Kind::Git);
+        assert!(n.stack(Kind::Git, Kind::Diff) && n.stack(Kind::Diff, Kind::Tasks)); n.show(Kind::Diff);
+        assert_eq!(n, Tabs(vec![Kind::Git, Kind::Diff, Kind::Tasks], 1));
+        n.remove(Kind::Git); n.remove(Kind::Tasks); assert_eq!(n, Panel(Kind::Diff));
     }
     #[test]
     fn edit_and_roundtrip() {
