@@ -1,9 +1,17 @@
 [package]
 name = "claudarium"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "A living terminal environment around the real Claude Code (unofficial)"
 publish = false
+authors = ["AbdullahZeynel"]
+license = "MIT"
+repository = "https://github.com/AbdullahZeynel/claudarium"
+readme = "README.md"
+keywords = ["claude", "tui", "terminal", "agents", "ratatui"]
+categories = ["command-line-utilities"]
+# 1.88: let-chains in edition 2024 and slice::as_chunks_mut both stabilised in 1.88 (ratatui-widgets and time need it too); local rustc is 1.100.1
+rust-version = "1.88"
 
 [dependencies]
 anyhow = "1"

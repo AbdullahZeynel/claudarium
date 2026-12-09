@@ -11,7 +11,7 @@ printf '{"model":{"id":"claude-opus-5-5","display_name":"Opus 5.5"},"effort":{"l
 h '{"hook_event_name":"UserPromptSubmit","prompt":"Build the API and the UI"}'
 tool PreToolUse null Agent t1 '"description":"Backend API"'; meta a1 claude-sonnet-5-5 "Backend API" t1
 tool PreToolUse null Agent t2 '"description":"Research"'; meta a2 claude-haiku-5-5 "Research" t2
-tool PreToolUse '"a1"' Edit e1 "\"file_path\":\"$PWD/src/app.rs\""; tool PreToolUse '"a2"' Read e2 "\"file_path\":\"$PWD/docs/PLAN.md\""
+tool PreToolUse '"a1"' Edit e1 "\"file_path\":\"$PWD/src/app.rs\""; tool PreToolUse '"a2"' Read e2 "\"file_path\":\"$PWD/docs/ARCHITECTURE.md\""
 [ -n "$MANY" ] && for i in 3 4 5 6; do tool PreToolUse '"a1"' Agent t$i "\"description\":\"Part $i\""; meta a$i claude-fable-5-2 "Part $i" t$i; done
 h '{"hook_event_name":"SubagentStop","agent_id":"a2","last_assistant_message":"Found three sources."}'
 [ -n "$MANY" ] && for i in $(seq 40); do tool PreToolUse '"a1"' Edit "x$i" "\"file_path\":\"$PWD/src/app.rs\""; tool PostToolUse '"a1"' Edit "x$i" "\"file_path\":\"$PWD/src/app.rs\""; tool PostToolUse '"a3"' Read "y$i" "\"file_path\":\"$PWD/src/git.rs\""; sleep 3; done

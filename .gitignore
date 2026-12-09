@@ -1,3 +1,4 @@
 /target
 /.claudarium-dev/
 __pycache__/
+/handoff/

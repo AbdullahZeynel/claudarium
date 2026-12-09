@@ -15,7 +15,7 @@ D = os.environ.get("CLAUDARIUM_REAL")
 if not D: sys.exit("set CLAUDARIUM_REAL to an already trusted project folder")
 D = str(Path(D).expanduser().resolve())
 state = tempfile.mkdtemp()
-env = {**{k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_CODE_", "CLAUDECODE", "CLAUDE_AGENT_"))}, "XDG_STATE_HOME": state, "TERM": "xterm-256color"}
+env = {**{k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_CODE_", "CLAUDECODE", "CLAUDE_AGENT_"))}, "XDG_STATE_HOME": state, "CLAUDARIUM_RUN_DIR": state + "/run", "TERM": "xterm-256color"}
 
 def plain(b): return re.sub(r"\x1b\[[0-9;?<>=]*[A-Za-z]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b_[^\x1b]*\x1b\\", "", b.decode(errors="replace"))
 

@@ -25,9 +25,9 @@ ALLOWED = ["Read", "Edit", "Write", "Glob", "Grep", "Bash(cargo *)", "Bash(git s
            "Bash(target/release/claudarium status)", "Bash(target/release/claudarium stop *)"]
 DENIED = ["Bash(git push *)", "Bash(sudo *)", "Bash(cargo publish *)", "Bash(cargo login *)"]
 PROMPT = ("You are continuing the unattended Claudarium build in this repository after an interruption. "
-          "Read .claudarium-dev/checkpoint.json, docs/PROGRESS.md, docs/PLAN.md and docs/DECISIONS.md, check git status, "
+          "Read .claudarium-dev/checkpoint.json, docs/build/PROGRESS.md, docs/build/PLAN.md and docs/ARCHITECTURE.md, check git status, "
           "then do the next unfinished item, test it and commit locally. Never push. If a command is denied, "
-          "record it in docs/PROGRESS.md and do something else. Update the checkpoint with scripts/shift.py "
+          "record it in docs/build/PROGRESS.md and do something else. Update the checkpoint with scripts/shift.py "
           "checkpoint at each milestone, and set --status complete only when the plan is really finished.")
 
 

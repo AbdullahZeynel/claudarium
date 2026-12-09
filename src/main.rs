@@ -25,6 +25,7 @@ const HELP: &str = "claudarium: a living terminal around the real Claude Code (u
   claudarium --panel NAME [DIR]       one panel of the same session, e.g. for a second monitor
   claudarium status                   list running sessions
   claudarium stop [DIR]               end the session of DIR
+  claudarium --version
 ";
 
 /// Called by Claude Code for every hook. Must be quick, silent and harmless when the app is gone.
@@ -66,6 +67,7 @@ fn main() -> Result<()> {
             server::send(&mut c, &ToServer::Stop)?;
         }
         Some("-h" | "--help" | "help") => print!("{HELP}"),
+        Some("-V" | "--version") => println!("claudarium {}", env!("CARGO_PKG_VERSION")),
         _ => {
             let cwd = dir(0)?;
             let sock = server::ensure(&cwd, &extra)?;

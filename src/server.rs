@@ -42,9 +42,12 @@ pub fn project_id(cwd: &Path) -> String {
     format!("{name}-{:08x}", h as u32)
 }
 
+/// Where session sockets live. `CLAUDARIUM_RUN_DIR` keeps test and screenshot sessions apart from real ones.
 pub fn run_dir() -> Result<PathBuf> {
-    let base = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?;
-    let d = PathBuf::from(base).join("claudarium");
+    let d = match std::env::var_os("CLAUDARIUM_RUN_DIR") {
+        Some(d) => PathBuf::from(d),
+        None => PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?).join("claudarium"),
+    };
     private_dir(&d)?;
     Ok(d)
 }
