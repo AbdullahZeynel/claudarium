@@ -44,11 +44,16 @@ pub enum ToServer {
     Hook(Value),
     Status(Value),
     Stop,
+    /// Send this prompt after Claude finishes its current turn.
+    Queue(String),
+    Unqueue(usize),
+    /// Restart Claude with `--continue`, picking up changed extension settings.
+    Restart,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ToClient {
-    Info { cwd: String, cols: u16, rows: u16, demo: bool },
+    Info { cwd: String, cols: u16, rows: u16, demo: bool, #[serde(default)] pid: Option<u32> },
     Size(u16, u16),
     Pty(String),
     Ev(Ev),

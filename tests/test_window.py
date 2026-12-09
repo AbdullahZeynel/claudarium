@@ -46,4 +46,17 @@ class T(unittest.TestCase):
         a.send(b"copy\r"); self.assertTrue(a.until("COPIED")); self.assertIn(b"\x1b]52;c;aGVsbG8=", a.out)
         a.send(b"ask\r"); self.assertTrue(a.until("ASKED")); self.assertNotIn(b"]52;c;?", a.out, "clipboard reads are not forwarded")
         self.srv.kill(); self.srv.wait(); self.assertTrue(a.until("Claude has exited")); a.send(b"\x00q"); self.assertEqual(a.wait(), 0)
+    def test_queue_waits_for_turn_end(self):
+        import json, socket
+        a = Window(self.d, self.env); self.assertTrue(a.until("READY"))
+        sock = self.t.name + "/run/claudarium/" + os.listdir(self.t.name + "/run/claudarium")[0]
+        c = socket.socket(socket.AF_UNIX); c.connect(sock); c.sendall(json.dumps({"Queue": "queued-hello"}).encode() + b"\n")
+        self.assertFalse(a.until("GOT[", 2.5), "nothing is sent before Claude has finished a turn")
+        hook = lambda ev: subprocess.run([BIN, "hook"], input=json.dumps({"hook_event_name": ev}).encode(), env={**self.env, "CLAUDARIUM_SOCK": sock}, check=True)
+        hook("UserPromptSubmit"); hook("Stop")
+        self.assertTrue(a.until("queued-hello", 6), "sent once the turn ended")
+        hook("Stop"); time.sleep(2.5)
+        log = "".join(f.read_text() for f in Path(self.t.name, "state").rglob("events-*.jsonl"))
+        self.assertEqual(log.count('"QueueSent"'), 1, "and only once")
+        c.close(); a.send(b"\x00q"); self.assertEqual(a.wait(), 0)
 if __name__ == "__main__": unittest.main()

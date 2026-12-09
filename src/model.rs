@@ -52,6 +52,8 @@ pub struct State {
     pub checks: Vec<Check>,
     pub status: serde_json::Value,
     pub timeline: Vec<Ev>,
+    /// Prompts waiting for the current turn to end (short forms; the daemon holds the full text).
+    pub queue: Vec<String>,
     /// Agent tool calls by tool id: who called, and the description.
     calls: HashMap<String, (Option<String>, String)>,
 }
@@ -60,7 +62,7 @@ impl Default for State {
     fn default() -> Self {
         let root = Agent { id: String::new(), parent: None, title: "Claude".into(), kind: "main session".into(), model: None, st: St::Idle,
             start: 0, end: None, doing: String::new(), result: None, log: vec![], files: vec![], at: None };
-        State { agents: vec![root], tasks: vec![], checks: vec![], status: Default::default(), timeline: vec![], calls: HashMap::new() }
+        State { agents: vec![root], tasks: vec![], checks: vec![], status: Default::default(), timeline: vec![], queue: vec![], calls: HashMap::new() }
     }
 }
 
@@ -92,6 +94,13 @@ impl State {
             if let Some(s) = &e.status { self.status = s.clone() }
             if e.model.is_some() { self.agents[0].model = e.model.clone() }
             return fx;
+        }
+        match e.kind.as_str() {
+            "Queued" => { self.queue.push(e.text.clone().unwrap_or_default()); return fx }
+            "Unqueued" => { if let Some(i) = e.text.as_deref().and_then(|t| t.parse::<usize>().ok()).filter(|i| *i < self.queue.len()) { self.queue.remove(i); } return fx }
+            "QueueSent" => { if !self.queue.is_empty() { self.queue.remove(0); } self.timeline.push(e.clone()); return fx }
+            "Restarted" => { self.timeline.push(e.clone()); return fx }
+            _ => {}
         }
         // Claude Code's own internal helpers report a stop without a start or a type. They are not agents of the user's work.
         if e.kind == "SubagentStop" && e.agent_type.as_deref().unwrap_or("").is_empty() && !self.agents.iter().any(|a| Some(&a.id) == e.agent.as_ref()) { return fx }
@@ -181,6 +190,14 @@ mod tests {
         assert!(s.apply(&Ev { agent_type: Some(String::new()), ..ev("SubagentStop", "x", "") }).is_empty());
         assert_eq!(s.agents.len(), 1);
         assert!(s.apply(&Ev { text: Some("<agent-message from=".into()), ..ev("UserPromptSubmit", "", "") }).is_empty());
+    }
+    #[test]
+    fn queue_follows_events() {
+        let mut s = State::default();
+        let q = |k: &str, t: &str| Ev { kind: k.into(), text: Some(t.into()), ..Ev::default() };
+        for e in [q("Queued", "a"), q("Queued", "b"), q("Queued", "c"), q("Unqueued", "1"), q("QueueSent", "a"), q("Unqueued", "7")] { s.apply(&e); }
+        assert_eq!(s.queue, ["c"]);
+        assert_eq!(s.agents.len(), 1);
     }
     #[test]
     fn nested_and_partial() {

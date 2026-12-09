@@ -16,7 +16,21 @@ pub const PLUM: Rgb = [172, 130, 160];
 pub const DIM: Rgb = [108, 98, 86];
 pub const LINE: Rgb = [66, 59, 51];
 pub const BG: Rgb = [27, 25, 22];
-pub const LANES: [Rgb; 6] = [CLAY, SKY, SAGE, GOLD, PLUM, SAND];
+
+/// Colours of the window. Sprites keep their own colours in every theme.
+#[derive(Clone, Copy, Debug)]
+pub struct Pal { pub name: &'static str, pub clay: Rgb, pub cream: Rgb, pub sand: Rgb, pub sage: Rgb, pub gold: Rgb, pub rose: Rgb, pub sky: Rgb, pub plum: Rgb, pub dim: Rgb, pub line: Rgb, pub bg: Rgb, pub sheet: Rgb, pub card: Rgb }
+impl Pal { pub fn lanes(&self) -> [Rgb; 6] { [self.clay, self.sky, self.sage, self.gold, self.plum, self.sand] } }
+pub const THEMES: [Pal; 4] = [
+    Pal { name: "clay", clay: CLAY, cream: CREAM, sand: SAND, sage: SAGE, gold: GOLD, rose: ROSE, sky: SKY, plum: PLUM, dim: DIM, line: LINE, bg: BG, sheet: [36, 32, 28], card: [38, 34, 30] },
+    Pal { name: "paper", clay: [190, 88, 56], cream: [44, 38, 32], sand: [104, 92, 78], sage: [74, 122, 62], gold: [160, 110, 24], rose: [178, 58, 50], sky: [52, 104, 146], plum: [134, 82, 124], dim: [150, 138, 122], line: [210, 200, 184], bg: [246, 241, 231], sheet: [236, 228, 214], card: [238, 231, 218] },
+    Pal { name: "night", clay: [222, 128, 96], cream: [226, 232, 242], sand: [150, 162, 184], sage: [128, 192, 152], gold: [232, 192, 112], rose: [232, 112, 112], sky: [118, 172, 232], plum: [182, 144, 214], dim: [88, 98, 120], line: [44, 52, 70], bg: [16, 19, 27], sheet: [26, 30, 42], card: [24, 28, 39] },
+    Pal { name: "contrast", clay: [255, 140, 92], cream: [255, 255, 255], sand: [222, 222, 222], sage: [120, 232, 120], gold: [255, 212, 80], rose: [255, 104, 104], sky: [112, 192, 255], plum: [232, 152, 255], dim: [176, 176, 176], line: [128, 128, 128], bg: [0, 0, 0], sheet: [18, 18, 18], card: [14, 14, 14] },
+];
+static THEME: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub fn pal() -> &'static Pal { &THEMES[THEME.load(std::sync::atomic::Ordering::Relaxed) % THEMES.len()] }
+pub fn set_theme(name: &str) -> bool { THEMES.iter().position(|t| t.name == name).map(|i| THEME.store(i, std::sync::atomic::Ordering::Relaxed)).is_some() }
+pub fn hex(c: Rgb) -> String { format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]) }
 pub fn cell(c: Rgb) -> Cell { Cell::Rgb(c[0], c[1], c[2]) }
 pub fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb { std::array::from_fn(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t) as u8) }
 
@@ -81,6 +95,10 @@ impl Canvas {
         }
         if let Some(pm) = cache.get(&key) { self.pm.draw_pixmap(0, 0, pm.as_ref(), &PixmapPaint { opacity: a.clamp(0.0, 1.0), ..Default::default() }, self.t.pre_translate(x - M, y - M), None) }
     }
+    /// A picture, scaled by `s`, with its top left at x, y.
+    pub fn image(&mut self, img: &Pixmap, x: f32, y: f32, s: f32) {
+        self.pm.draw_pixmap(0, 0, img.as_ref(), &PixmapPaint { quality: FilterQuality::Bilinear, ..Default::default() }, self.t.pre_translate(x, y).pre_scale(s, s), None)
+    }
     pub fn sprite(&mut self, g: &crate::mascot::Grid, x: f32, y: f32, s: f32, a: f32) {
         if !self.fine { return }
         for (i, c) in g.px.iter().enumerate() { if let Some(c) = c
@@ -98,8 +116,8 @@ impl Canvas {
             let (mut mask, mut lit, mut dim, mut n) = (0, [0u32; 3], [0u32; 3], 0);
             for (j, row) in DOT.iter().enumerate() { for (i, bit) in row.iter().enumerate() {
                 let Some(p) = self.pm.pixel(x as u32 * 2 + i as u32, y as u32 * 4 + j as u32) else { continue };
-                let v: [u32; 3] = std::array::from_fn(|k| [p.red(), p.green(), p.blue()][k] as u32 + BG[k] as u32 * (255 - p.alpha() as u32) / 255);
-                if v.iter().zip(BG).map(|(v, b)| v.abs_diff(b as u32)).sum::<u32>() > 70 { mask |= bit; n += 1; for k in 0..3 { lit[k] += v[k] } } else { for k in 0..3 { dim[k] += v[k] } }
+                let v: [u32; 3] = std::array::from_fn(|k| [p.red(), p.green(), p.blue()][k] as u32 + pal().bg[k] as u32 * (255 - p.alpha() as u32) / 255);
+                if v.iter().zip(pal().bg).map(|(v, b)| v.abs_diff(b as u32)).sum::<u32>() > 70 { mask |= bit; n += 1; for k in 0..3 { lit[k] += v[k] } } else { for k in 0..3 { dim[k] += v[k] } }
             } }
             let avg = |s: [u32; 3], n: u32| cell(s.map(|v| (v / n.max(1)).min(255) as u8));
             if n == 8 { c.set_bg(avg(lit, 8)); }

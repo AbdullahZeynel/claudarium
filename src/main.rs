@@ -1,3 +1,6 @@
+//! claudarium: a living terminal around the real Claude Code.
+// Drawing calls take positions, sizes and colours; grouping them in structs would only add noise.
+#![allow(clippy::too_many_arguments, clippy::large_enum_variant)]
 mod app;
 mod brain;
 mod canvas;
@@ -5,6 +8,7 @@ mod ext;
 mod git;
 mod layout;
 mod mascot;
+mod procs;
 mod model;
 mod proto;
 mod server;
@@ -12,7 +16,7 @@ mod term;
 
 use anyhow::{Context, Result};
 use proto::ToServer;
-use std::{io::Read, os::unix::{net::UnixStream, process::CommandExt}, path::PathBuf, process::{Command, Stdio}, time::Duration};
+use std::{io::Read, os::unix::net::UnixStream, path::PathBuf, time::Duration};
 
 const HELP: &str = "claudarium: a living terminal around the real Claude Code (unofficial)
 
@@ -64,16 +68,7 @@ fn main() -> Result<()> {
         Some("-h" | "--help" | "help") => print!("{HELP}"),
         _ => {
             let cwd = dir(0)?;
-            let sock = server::socket_for(&cwd)?;
-            if UnixStream::connect(&sock).is_err() {
-                let mut c = Command::new(std::env::current_exe()?);
-                c.arg("serve").arg(&cwd).arg("--").args(&extra).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-                c.process_group(0).spawn()?;
-                for _ in 0..50 {
-                    if UnixStream::connect(&sock).is_ok() { break }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-            }
+            let sock = server::ensure(&cwd, &extra)?;
             app::run(cwd, &sock, panel, start)?;
         }
     }

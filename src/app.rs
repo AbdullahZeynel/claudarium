@@ -1,20 +1,19 @@
 //! One window: connects to the daemon, draws panels, sends input. Several windows can share a session.
-use crate::{brain::{self, Brain, Link, Sort}, canvas::*, ext, git::{self, Repo}, layout::{self, Handle, Kind, Node}, mascot::{self, Act, Ledge, Pet, Pose, Who}, model::*, proto::*, server, term};
+use crate::{brain::{self, Brain, Link, Sort}, canvas::*, ext, git::{self, Repo}, layout::{self, Handle, Kind, Node}, mascot::{self, Act, Ledge, Pet, Pose, Who}, model::*, procs, proto::*, server, term};
 use anyhow::{Context, Result};
 use base64::{Engine, prelude::BASE64_STANDARD as B64};
 use crossterm::{cursor, event::{self, *}, execute, terminal};
 use ratatui::{Terminal, backend::CrosstermBackend, buffer::Buffer, layout::{Position, Rect}, style::{Modifier, Style}, text::{Line, Span}, widgets::{Block, BorderType, Clear, Paragraph, Widget, Wrap}};
-use std::{collections::{HashMap, HashSet}, io::{BufRead, BufReader, Write, stdout}, os::unix::net::UnixStream, path::{Path, PathBuf}, process::{Command, Stdio}, sync::mpsc::{Receiver, TryRecvError, channel}, thread, time::{Duration, Instant}};
+use std::{collections::{HashMap, HashSet}, io::{BufRead, BufReader, Write, stdout}, os::unix::net::UnixStream, path::{Path, PathBuf}, process::{Command, Stdio}, sync::{Arc, atomic::{AtomicU32, Ordering}, mpsc::{Receiver, TryRecvError, channel}}, thread, time::{Duration, Instant}};
 
-const MENU: [(&str, &str); 29] = [("Tab", "next panel"), ("c", "focus Claude"), ("1-7", "layouts: development, agents, git, brain, focus, ambient, overnight"), ("z", "maximize / restore"),
+const MENU: &[(&str, &str)] = &[("Tab", "next panel"), ("c", "focus Claude"), ("1-7", "layouts: development, agents, git, brain, focus, ambient, overnight"), ("z", "maximize / restore"),
     ("x", "hide panel"), ("a", "add a panel beside this one"), ("A", "add a panel below this one"), ("T", "add a panel as a tab here"), ("[ ]", "previous / next tab"), ("w", "swap with next panel"), ("← →", "narrower / wider"), ("↑ ↓", "shorter / taller"),
-    ("d", "detach panel to its own window"), ("s", "save as the start layout"), ("S", "save the layout under a name"), ("L", "load a named layout"), ("m", "residents on / off"), ("r", "reduced motion on / off"), ("g", "pixel graphics on / off"),
-    ("b", "own background / terminal background"), ("R", "replay this session"), ("H", "replay an earlier session of this project"), ("f", "find a file and mention it to Claude"), ("e", "find a file and open it in your editor"), ("p", "open another project in a new window"),
+    ("d", "detach panel to its own window"), ("s", "save as the start layout"), ("S", "save the layout under a name"), ("L", "load a named layout"), ("t", "colour theme"), ("m", "residents on / off"), ("r", "reduced motion on / off"), ("g", "pixel graphics on / off"),
+    ("b", "own background / terminal background"), ("R", "replay this session"), ("H", "replay an earlier session of this project"), ("f", "find a file and mention it to Claude"), ("i", "add a file to the tray"), ("e", "find a file and open it in your editor"),
+    ("u", "queue a prompt for when Claude is done"), ("C", "restart Claude, keeping the conversation"), ("P", "switch this window to another project"), ("p", "open another project in a new window"),
     ("l", "prompt library"), ("n", "desktop notifications on / off"), ("q", "close window, session keeps running"), ("Q", "end the session")];
 
-const SHEET: Rgb = [36, 32, 28];
-
-fn st_color(s: St) -> Rgb { match s { St::Running => CLAY, St::Waiting => GOLD, St::Done => SAGE, St::Failed => ROSE, St::Idle => SAND, St::Unknown => DIM } }
+fn st_color(s: St) -> Rgb { match s { St::Running => pal().clay, St::Waiting => pal().gold, St::Done => pal().sage, St::Failed => pal().rose, St::Idle => pal().sand, St::Unknown => pal().dim } }
 fn cut(s: &str, n: usize) -> String { if s.chars().count() <= n { s.into() } else { s.chars().take(n.saturating_sub(1)).chain(['…']).collect() } }
 fn ago(s: i64) -> String { match s { s if s < 60 => "now".into(), s if s < 3600 => format!("{}m", s / 60), s if s < 86400 => format!("{}h", s / 3600), s => format!("{}d", s / 86400) } }
 fn span(ms: u64) -> String { let s = ms / 1000; if s < 60 { format!("{s}s") } else if s < 3600 { format!("{}m{:02}s", s / 60, s % 60) } else { format!("{}h{:02}m", s / 3600, s / 60 % 60) } }
@@ -27,8 +26,8 @@ enum Mode { Normal, Menu, Add(Place), Replay(usize), Pick }
 enum Place { Beside, Below, Tab }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Use { Mention, Edit, Project, Prompt, BrainNode, Skill, SaveLayout, LoadLayout, History }
-/// A searchable list. `Skill` uses the typed text itself.
+enum Use { Mention, Edit, Project, Prompt, BrainNode, Skill, SaveLayout, LoadLayout, History, Theme, Queue, Attach, Switch }
+/// A searchable list. `Skill`, `SaveLayout` and `Queue` use the typed text itself.
 struct Picker { kind: Use, title: &'static str, query: String, items: Vec<String>, sel: usize }
 impl Picker {
     fn hits(&self) -> Vec<&String> {
@@ -59,6 +58,13 @@ pub struct App {
     pets: Vec<Pet>, show_pets: bool, calm: bool, kitty: bool, cw: f32, ch: f32, now: f32,
     sprites: HashMap<(Who, Pose), u32>, images: Vec<u32>, frames: HashMap<u32, (Rect, Vec<u8>)>, halos: Halos, n: u64, picker: Option<Picker>, events: Vec<Ev>, tape: Vec<Ev>, tape_name: String, play: bool, play_at: f32, own_bg: bool, house: Option<u32>, brain: Brain, brain_was: Option<String>, pos: Vec<(f32, f32)>, view: (f32, f32, f32), layer: usize, hits: Vec<(Rect, usize)>, grab: Option<(u16, u16)>, exts: Vec<ext::Item>, notify: bool, seen_focus: bool,
     note: (String, f32), detached: bool, quit: bool,
+    rx: Receiver<ToClient>, repo_rx: Receiver<Repo>, graph_rx: Receiver<Brain>, fit: Option<(u16, u16)>,
+    /// Claude's pid, followed by the process watcher.
+    root: Arc<AtomicU32>, procs_rx: Receiver<procs::Snap>, snap: procs::Snap, cpu: Vec<f32>,
+    /// A second press of this key confirms: stop a process, restart Claude.
+    armed: Option<(char, u32, f32)>,
+    tray: Vec<PathBuf>, thumb: Option<(PathBuf, Option<tiny_skia::Pixmap>)>, off: serde_json::Value,
+    others: Vec<PathBuf>, others_at: f32, tab_hits: Vec<(u16, u16, PathBuf)>,
 }
 
 fn recent() -> Vec<String> { server::state_dir().ok().and_then(|d| std::fs::read_to_string(d.join("recent.txt")).ok()).unwrap_or_default().lines().filter(|l| Path::new(l).is_dir()).map(Into::into).collect() }
@@ -70,10 +76,91 @@ fn remember(cwd: &Path) -> Result<()> {
 fn layouts() -> std::collections::BTreeMap<String, Node> { server::state_dir().ok().and_then(|d| std::fs::read(d.join("layouts.json")).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default() }
 fn prompts() -> Vec<String> { server::state_dir().ok().and_then(|d| std::fs::read_to_string(d.join("prompts.txt")).ok()).unwrap_or_default().lines().filter(|l| !l.trim().is_empty()).map(Into::into).collect() }
 fn config() -> Result<PathBuf> { Ok(server::state_dir()?.join("layout.json")) }
+fn prefs() -> serde_json::Value { server::state_dir().ok().and_then(|d| std::fs::read(d.join("prefs.json")).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default() }
+fn save_pref(k: &str, v: serde_json::Value) { let mut p = prefs(); if !p.is_object() { p = serde_json::json!({}) } p[k] = v; if let Ok(d) = server::state_dir() { let _ = std::fs::write(d.join("prefs.json"), serde_json::to_vec_pretty(&p).unwrap_or_default()); } }
+fn colours(own_bg: bool) -> String { let p = pal(); format!("\x1b]10;{}\x1b\\{}", hex(p.cream), if own_bg { format!("\x1b]11;{}\x1b\\", hex(p.bg)) } else { "\x1b]111\x1b\\".into() }) }
+fn tray_file(cwd: &Path) -> Option<PathBuf> { server::state_dir().ok().map(|d| d.join(server::project_id(cwd)).join("tray.txt")) }
+fn load_tray(cwd: &Path) -> Vec<PathBuf> { tray_file(cwd).and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default().lines().map(PathBuf::from).filter(|p| p.is_file()).collect() }
+fn load_off(cwd: &Path) -> serde_json::Value { server::overrides_path(cwd).ok().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| serde_json::json!({})) }
+/// Which off-list an extension group uses; None for groups that cannot be switched off.
+fn off_key(group: &str) -> Option<&'static str> { match group { "Skills" => Some("skills"), "Plugins" => Some("plugins"), "MCP servers" => Some("mcp"), _ => None } }
+fn size_of(b: u64) -> String { if b < 1024 { format!("{b} B") } else if b < 1 << 20 { format!("{:.0} KB", b as f32 / 1024.0) } else { format!("{:.1} MB", b as f32 / 1048576.0) } }
+const SPARK: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
 impl App {
     fn send(&mut self, m: ToServer) { if server::send(&mut self.sock, &m).is_err() { self.say("the session is gone") } }
     fn say(&mut self, s: &str) { self.note = (s.into(), self.now + 4.0) }
+    /// True on the second press of `key` within four seconds for the same thing.
+    fn confirm(&mut self, key: char, what: u32, ask: &str) -> bool {
+        if self.armed.is_some_and(|a| a.0 == key && a.1 == what && self.now < a.2) { self.armed = None; return true }
+        self.armed = Some((key, what, self.now + 4.0)); self.say(ask); false
+    }
+    fn theme(&mut self, name: &str) {
+        if !set_theme(name) { return }
+        let _ = write!(stdout(), "{}", colours(self.own_bg));
+        self.frames.clear(); self.house = None; self.halos.clear();
+        save_pref("theme", name.into());
+        self.say(&format!("theme {name}"));
+    }
+    fn add_tray(&mut self, f: PathBuf) {
+        let f = if f.is_absolute() { f } else { self.cwd.join(f) };
+        if !f.is_file() { return self.say(&format!("not a file: {}", f.display())) }
+        if !self.tray.contains(&f) { self.tray.push(f) }
+        self.save_tray(); self.say(&format!("{} in the tray", self.tray.len()));
+    }
+    fn save_tray(&self) { if let Some(t) = tray_file(&self.cwd) { let _ = std::fs::write(t, self.tray.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join("\n")); } }
+    /// Put every tray file in Claude's prompt as a mention and empty the tray.
+    fn send_tray(&mut self) {
+        if self.tray.is_empty() { return self.say("the tray is empty") }
+        let t: String = self.tray.iter().map(|p| { let r = p.strip_prefix(&self.cwd).unwrap_or(p).to_string_lossy().into_owned(); if r.contains(' ') { format!("@\"{r}\" ") } else { format!("@{r} ") } }).collect();
+        self.tray.clear(); self.save_tray(); self.insert(&t);
+    }
+    /// Save the image on the Wayland clipboard as a PNG and put it in the tray.
+    fn paste_image(&mut self) {
+        let Ok(d) = server::state_dir().map(|d| d.join(server::project_id(&self.cwd)).join("clips")) else { return };
+        let _ = std::fs::create_dir_all(&d);
+        let f = d.join(format!("clip-{}.png", server::now_ms() / 1000));
+        match Command::new("wl-paste").args(["--no-newline", "--type", "image/png"]).stderr(Stdio::null()).output() {
+            Ok(o) if o.status.success() && o.stdout.starts_with(b"\x89PNG") => { if std::fs::write(&f, &o.stdout).is_ok() { self.add_tray(f) } }
+            Ok(_) => self.say("no image on the clipboard"), Err(e) => self.say(&format!("wl-paste: {e}")),
+        }
+    }
+    fn is_off(&self, x: &ext::Item) -> bool { off_key(x.group).is_some_and(|k| self.off[k].as_array().is_some_and(|a| a.iter().any(|n| n.as_str() == Some(&x.name)))) }
+    /// Switch a skill, plugin or MCP server off or on for this project. It takes effect when Claude restarts.
+    fn toggle_ext(&mut self, x: &ext::Item) {
+        let Some(k) = off_key(x.group) else { return self.say("only skills, plugins and MCP servers can be switched off") };
+        if !self.off.is_object() { self.off = serde_json::json!({}) }
+        let was = self.is_off(x);
+        let mut list: Vec<serde_json::Value> = self.off[k].as_array().cloned().unwrap_or_default();
+        list.retain(|n| n.as_str() != Some(&x.name));
+        if !was { list.push(x.name.clone().into()) }
+        self.off[k] = list.into();
+        let r = server::overrides_path(&self.cwd).and_then(|p| Ok(std::fs::write(p, serde_json::to_vec_pretty(&self.off)?)?));
+        self.say(&match r { Ok(_) => format!("{} {} · Ctrl+Space C restarts Claude to apply", x.name, if was { "on" } else { "off" }), Err(e) => e.to_string() });
+    }
+    /// Point this window at another project's session, starting one if needed.
+    fn switch(&mut self, dir: PathBuf) {
+        if dir == self.cwd { return }
+        let r = server::ensure(&dir, &[]).and_then(|s| connect(&s));
+        let (sock, rx) = match r { Ok(x) => x, Err(e) => return self.say(&format!("could not open {}: {e}", dir.display())) };
+        self.sock = sock; self.rx = rx; self.cwd = dir.clone();
+        self.vt = vt100::Parser::new_with_callbacks(server::nz(30), server::nz(100), 5000, Copy::default());
+        self.state = State::default(); self.repo = Repo::default(); self.known.clear(); self.born.clear(); self.diff = Default::default(); self.sel.clear();
+        self.pulses.clear(); self.seen.clear(); self.touched.clear(); self.events.clear(); self.brain = Brain::default(); self.brain_was = None; self.pos.clear();
+        self.live = false; self.exited = None; self.demo = false; self.fit = None; self.view = (0.0, 0.0, 1.0); self.mode = Mode::Normal;
+        self.repo_rx = git::watch(dir.clone()); self.graph_rx = brain::watch(dir.clone());
+        self.exts = ext::discover(&std::env::home_dir().unwrap_or_default(), &dir); self.off = load_off(&dir); self.tray = load_tray(&dir); self.thumb = None;
+        self.root.store(0, Ordering::Relaxed); self.snap = Default::default(); self.cpu.clear();
+        let _ = remember(&dir); self.others_at = -9.0;
+        self.say(&format!("now showing {}", dir.display()));
+    }
+    /// Recent projects whose session is running, for the header.
+    fn refresh_others(&mut self) {
+        let run = server::run_dir().ok();
+        self.others = recent().into_iter().map(PathBuf::from).filter(|p| run.as_ref().zip(server::socket_for(p).ok()).is_some_and(|(_, s)| s.exists())).take(8).collect();
+        if !self.others.contains(&self.cwd) { self.others.insert(0, self.cwd.clone()) }
+        self.others_at = self.now;
+    }
     /// Put text in Claude's prompt without sending it. The user presses Enter.
     fn insert(&mut self, t: &str) {
         let t = t.replace("\x1b", "");
@@ -94,11 +181,15 @@ impl App {
             Use::Project => ("Open a project in a new window", recent()), Use::Skill => ("New project skill: type a name", vec![]),
             Use::Prompt => ("Prompt library", prompts()), Use::SaveLayout => ("Save layout: type a name", vec![]),
             Use::LoadLayout => ("Load a layout", layouts().into_iter().map(|l| l.0).collect()), Use::History => ("Replay an earlier session", self.logs()),
+            Use::Theme => ("Colour theme", THEMES.iter().map(|t| t.name.to_owned()).collect()), Use::Queue => ("Queue a prompt: it is sent when Claude finishes its turn", vec![]),
+            Use::Attach => ("Add a file to the tray", self.brain.files.clone()),
+            Use::Switch => ("Switch this window to a project (● running)", { self.refresh_others(); recent().into_iter().map(|r| if self.others.contains(&PathBuf::from(&r)) { format!("● {r}") } else { format!("  {r}") }).collect() }),
         };
         self.picker = Some(Picker { kind, title, query: String::new(), items, sel: 0 }); self.mode = Mode::Pick;
     }
     fn picked(&mut self, p: Picker) {
-        let Some(t) = p.hits().get(p.sel).map(|s| s.to_string()).or(matches!(p.kind, Use::Skill | Use::SaveLayout).then(|| p.query.clone())) else { return };
+        let typed = matches!(p.kind, Use::Skill | Use::SaveLayout | Use::Queue);
+        let Some(t) = (if typed { Some(p.query.clone()) } else { p.hits().get(p.sel).map(|s| s.to_string()) }) else { return };
         match p.kind {
             Use::Mention => self.insert(&if t.contains(' ') { format!("@\"{t}\" ") } else { format!("@{t} ") }), Use::Edit => { let f = self.cwd.join(t); self.edit(&f) }
             Use::BrainNode => if let Some(i) = self.brain.nodes.iter().position(|n| n.path == t) { self.sel.insert(Kind::Brain.title(), i); let side = |f: fn(&brain::Node) -> f32| { let v = self.brain.nodes.iter().map(f); (v.clone().fold(f32::MAX, f32::min) + v.fold(f32::MIN, f32::max)) / 2.0 };
@@ -112,9 +203,13 @@ impl App {
                 let text = server::state_dir().ok().and_then(|d| std::fs::read_to_string(d.join(server::project_id(&self.cwd)).join(f)).ok()).unwrap_or_default();
                 self.tape = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
                 self.tape_name = t.split("   ").next().unwrap_or("").into();
-                if !self.layout.has(Kind::Network) { if let Some(l) = layout::preset("agents") { self.layout = l } }
+                if !self.layout.has(Kind::Network) && let Some(l) = layout::preset("agents") { self.layout = l }
                 self.focus = Kind::Network; self.mode = Mode::Replay(self.tape.len());
             }
+            Use::Theme => self.theme(&t),
+            Use::Queue => if !t.trim().is_empty() { self.send(ToServer::Queue(t.trim().into())); self.say("queued; it goes in when Claude finishes its turn") },
+            Use::Attach => self.add_tray(PathBuf::from(&t)),
+            Use::Switch => self.switch(PathBuf::from(t.trim_start_matches(['●', ' ']))),
             Use::Skill => match ext::new_skill(&self.cwd, t.trim()) { Ok(f) => { self.exts = ext::discover(&std::env::home_dir().unwrap_or_default(), &self.cwd); self.edit(&f) } Err(e) => self.say(&e) },
         }
     }
@@ -162,7 +257,8 @@ impl App {
 
     fn pick(&mut self, down: bool) {
         let len = match self.focus { Kind::Network => self.state.agents.len(), Kind::Git => self.repo.commits.len(), Kind::Timeline => self.state.timeline.len(),
-            Kind::Workspace => self.repo.files.len(), Kind::Diff => self.diff.1.len(), Kind::Extensions => self.exts.len(), _ => 0 };
+            Kind::Workspace => self.repo.files.len(), Kind::Diff => self.diff.1.len(), Kind::Extensions => self.exts.len(),
+            Kind::Tasks => self.state.queue.len(), Kind::Processes => self.snap.procs.len(), Kind::Tray => self.tray.len(), _ => 0 };
         let s = self.sel.entry(self.focus.title()).or_default();
         *s = if down { (*s + 1).min(len.saturating_sub(1)) } else { s.saturating_sub(1) };
         if matches!(self.focus, Kind::Git | Kind::Workspace) { self.load_diff() }
@@ -205,9 +301,11 @@ impl App {
             KeyCode::Char('r') => { self.calm = !self.calm; self.say(if self.calm { "reduced motion on" } else { "reduced motion off" }) }
             KeyCode::Char('g') => self.kitty = !self.kitty,
             KeyCode::Char('S') => self.open_picker(Use::SaveLayout), KeyCode::Char('L') => self.open_picker(Use::LoadLayout), KeyCode::Char('H') => self.open_picker(Use::History),
-            KeyCode::Char('b') => { self.own_bg = !self.own_bg; let _ = write!(stdout(), "{}", if self.own_bg { "\x1b]11;#1b1916\x1b\\" } else { "\x1b]111\x1b\\" }); }
+            KeyCode::Char('b') => { self.own_bg = !self.own_bg; let _ = write!(stdout(), "{}", colours(self.own_bg)); }
             KeyCode::Char('R') => { self.tape = self.events.clone(); self.tape_name = "this session".into(); self.mode = Mode::Replay(self.tape.len()) }
             KeyCode::Char('f') => self.open_picker(Use::Mention), KeyCode::Char('e') => self.open_picker(Use::Edit), KeyCode::Char('p') => self.open_picker(Use::Project), KeyCode::Char('l') => self.open_picker(Use::Prompt),
+            KeyCode::Char('t') => self.open_picker(Use::Theme), KeyCode::Char('u') => self.open_picker(Use::Queue), KeyCode::Char('i') => self.open_picker(Use::Attach), KeyCode::Char('P') => self.open_picker(Use::Switch),
+            KeyCode::Char('C') => if self.demo { self.say("this is a demo session; there is no Claude to restart") } else if self.state.active() == 0 || self.confirm('C', 0, "Claude is working. Ctrl+Space C again restarts it anyway") { self.send(ToServer::Restart); self.say("restarting Claude with --continue") },
             KeyCode::Char('n') => { self.notify = !self.notify; self.say(if self.notify { "notifications on" } else { "notifications off" }) }
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('Q') => { self.send(ToServer::Stop); self.quit = true }
@@ -221,7 +319,7 @@ impl App {
                 let leader = k.modifiers.contains(KeyModifiers::CONTROL) && matches!(k.code, KeyCode::Char(' '));
                 match self.mode {
                     Mode::Menu => return if leader { self.mode = Mode::Normal } else { self.command(k) },
-                    Mode::Add(h) => { if let KeyCode::Char(c @ '0'..='9') = k.code { let new = Kind::ALL[c as usize - '0' as usize]; if !self.layout.has(new) { if h == Place::Tab { self.layout.stack(self.focus, new); } else { self.layout.split(self.focus, new, h == Place::Beside); } } self.layout.show(new); self.focus = new; } return self.mode = Mode::Normal }
+                    Mode::Add(h) => { if let KeyCode::Char(c) = k.code && let Some(i) = Kind::KEYS.find(c) { let new = Kind::ALL[i]; if !self.layout.has(new) { if h == Place::Tab { self.layout.stack(self.focus, new); } else { self.layout.split(self.focus, new, h == Place::Beside); } } self.layout.show(new); self.focus = new; } return self.mode = Mode::Normal }
                     Mode::Replay(n) => return self.mode = match k.code { KeyCode::Left => Mode::Replay(n.saturating_sub(1)), KeyCode::Right => Mode::Replay((n + 1).min(self.tape.len())), KeyCode::Home => Mode::Replay(0), KeyCode::End => Mode::Replay(self.tape.len()), KeyCode::Char(' ') => { self.play = !self.play; Mode::Replay(if n == self.tape.len() { 0 } else { n }) } _ => { self.play = false; Mode::Normal } },
                     Mode::Pick => {
                         let Some(mut p) = self.picker.take() else { return self.mode = Mode::Normal };
@@ -239,11 +337,13 @@ impl App {
                 if leader { self.mode = Mode::Menu }
                 else if self.focus == Kind::Claude { self.vt.screen_mut().set_scrollback(0); let b = term::key(k, self.vt.screen().application_cursor()); self.send(ToServer::Input(B64.encode(b))) }
                 else if self.focus == Kind::Brain && self.brain_input(k.code) {}
-                else if self.focus == Kind::Extensions && matches!(k.code, KeyCode::Enter | KeyCode::Char('n')) {
+                else if self.focus == Kind::Extensions && matches!(k.code, KeyCode::Enter | KeyCode::Char('n' | ' ')) {
                     if k.code == KeyCode::Char('n') { return self.open_picker(Use::Skill) }
+                    if k.code == KeyCode::Char(' ') { if let Some(i) = self.exts.get(self.sel(Kind::Extensions)).cloned() { self.toggle_ext(&i) } return }
                     let Some(i) = self.exts.get(self.sel(Kind::Extensions)).cloned() else { return };
                     match (i.group, i.file) { (_, Some(f)) => self.edit(&f), ("Plugins", _) => self.insert("/plugin"), _ => self.insert("/mcp") }
                 }
+                else if self.panel_key(k.code) {}
                 else { match k.code {
                     KeyCode::Char('e') if self.focus == Kind::Workspace => if let Some(f) = self.repo.files.get(self.sel(Kind::Workspace)) { let f = git::git(&self.cwd, &["rev-parse", "--show-toplevel"]).map_or(self.cwd.clone(), |t| t.trim().into()).join(&f.1); self.edit(&f) },
                     KeyCode::Down | KeyCode::Char('j') => self.pick(true), KeyCode::Up | KeyCode::Char('k') => self.pick(false),
@@ -251,6 +351,12 @@ impl App {
                     KeyCode::Enter if matches!(self.focus, Kind::Git | Kind::Workspace) => { self.load_diff(); if !self.layout.has(Kind::Diff) { self.layout.split(self.focus, Kind::Diff, true); } }
                     KeyCode::Esc => self.focus = Kind::Claude, KeyCode::Char('?') => self.mode = Mode::Menu, _ => {}
                 } }
+            }
+            Event::Paste(s) if self.focus == Kind::Tray => { // dropped files arrive as paths or file:// URLs
+                for w in s.split(['\n', '\r']).flat_map(|l| if Path::new(l.trim()).exists() { vec![l.trim()] } else { l.split_whitespace().collect() }) {
+                    let w = w.trim_matches(['\'', '"']); let w = w.strip_prefix("file://").unwrap_or(w);
+                    if !w.is_empty() { self.add_tray(PathBuf::from(w)) }
+                }
             }
             Event::Paste(s) if self.focus == Kind::Claude => {
                 let s = if self.vt.screen().bracketed_paste() { format!("\x1b[200~{}\x1b[201~", s.replace("\x1b[201~", "")) } else { s };
@@ -262,6 +368,31 @@ impl App {
             Event::Resize(..) => { self.frames.clear(); for p in &mut self.pets { p.shown = None } self.house = None } // the resize clears the screen, images included
             _ => {}
         }
+    }
+
+    /// Keys of Tasks, Processes, Tray, and `+` (add to tray) in Workspace and Brain. True when used.
+    fn panel_key(&mut self, k: KeyCode) -> bool {
+        match (self.focus, k) {
+            (Kind::Tasks, KeyCode::Char('d') | KeyCode::Delete) => { let i = self.sel(Kind::Tasks); if i < self.state.queue.len() { self.send(ToServer::Unqueue(i)) } }
+            (Kind::Tasks, KeyCode::Char('u')) => self.open_picker(Use::Queue),
+            (Kind::Processes, KeyCode::Char('x')) => {
+                let Some(p) = self.snap.procs.get(self.sel(Kind::Processes)).cloned() else { return true };
+                if p.depth == 0 { self.say("that is Claude itself; Ctrl+Space Q ends the session") }
+                else if self.confirm('x', p.pid, &format!("x again stops {} (pid {})", p.name, p.pid)) {
+                    let ok = Command::new("kill").args(["-TERM", &p.pid.to_string()]).status().is_ok_and(|s| s.success());
+                    self.say(&if ok { format!("sent TERM to {} ({})", p.name, p.pid) } else { format!("could not stop {}", p.pid) });
+                }
+            }
+            (Kind::Tray, KeyCode::Enter) => self.send_tray(),
+            (Kind::Tray, KeyCode::Char('d') | KeyCode::Delete) => { let i = self.sel(Kind::Tray); if i < self.tray.len() { self.tray.remove(i); self.save_tray() } }
+            (Kind::Tray, KeyCode::Char('c')) => { self.tray.clear(); self.save_tray() }
+            (Kind::Tray, KeyCode::Char('v')) => self.paste_image(),
+            (Kind::Tray, KeyCode::Char('a' | 'i')) => self.open_picker(Use::Attach),
+            (Kind::Workspace, KeyCode::Char('+' | 'a')) => if let Some(f) = self.repo.files.get(self.sel(Kind::Workspace)).map(|f| f.1.clone()) { let top = git::git(&self.cwd, &["rev-parse", "--show-toplevel"]).map_or(self.cwd.clone(), |t| t.trim().into()); self.add_tray(top.join(f)) },
+            (Kind::Brain, KeyCode::Char('a')) => if let Some(n) = self.brain.nodes.get(self.sel(Kind::Brain)).filter(|n| n.sort != Sort::Dir).map(|n| n.path.clone()) { self.add_tray(PathBuf::from(n)) },
+            _ => return false,
+        }
+        true
     }
 
     fn mouse(&mut self, m: MouseEvent) {
@@ -280,8 +411,9 @@ impl App {
             MouseEventKind::Down(_) => { self.focus = Kind::Brain; if let Some(h) = self.hits.iter().find(|h| h.0.contains(at)) { let i = h.1; self.sel.insert(Kind::Brain.title(), i); } else { self.grab = Some((m.column, m.row)) } return } _ => {}
         } }
         if let MouseEventKind::Down(_) = m.kind {
+            if m.row == 0 && let Some(t) = self.tab_hits.iter().find(|t| (t.0..t.1).contains(&m.column)).map(|t| t.2.clone()) { return self.switch(t) }
             if let Some(p) = self.pets.iter_mut().find(|p| self.show_pets && (p.x / self.cw - m.column as f32).abs() < 3.0 && (p.y / self.ch - m.row as f32 - 0.5).abs() < 1.2) { return p.set(Act::Wave, 2.5) }
-            let on_tab = self.areas.iter().any(|a| a.1.y == m.row && a.1.contains(at) && self.layout.tabs(a.0).len() > 1 && m.column > a.1.x + 1 && m.column < a.1.x + 44);
+            let on_tab = self.areas.iter().any(|a| a.1.y == m.row && a.1.contains(at) && self.layout.tabs(a.0).len() > 1 && m.column > a.1.x + 1 && m.column < a.1.x + 3 + self.layout.tabs(a.0).iter().map(|k| k.title().chars().count() as u16 + 2).sum::<u16>());
             if let Some(h) = self.handles.iter().find(|h| h.at.contains(at) && !on_tab) { return self.drag = Some(h.clone()) }
             if let Some(a) = self.areas.iter().find(|a| a.1.contains(at)).copied() {
                 self.focus = a.0;
@@ -310,28 +442,28 @@ impl App {
         let mut v: Vec<Line> = vec![];
         match k {
             Kind::Workspace => {
-                v.push(Line::from(s(cut(&self.cwd.to_string_lossy(), w), CREAM)));
+                v.push(Line::from(s(cut(&self.cwd.to_string_lossy(), w), pal().cream)));
                 if self.repo.is_repo {
-                    v.push(Line::from(vec![s(format!("{} ", self.repo.branch), CLAY), s(format!("staged {}  changed {}  new {}", self.repo.staged, self.repo.unstaged, self.repo.untracked), SAND)]));
-                    if self.repo.worktrees.len() > 1 { v.push(Line::from(s(format!("{} worktrees", self.repo.worktrees.len()), SAND))) }
-                } else { v.push(Line::from(s("not a git repository".into(), DIM))) }
+                    v.push(Line::from(vec![s(format!("{} ", self.repo.branch), pal().clay), s(format!("staged {}  changed {}  new {}", self.repo.staged, self.repo.unstaged, self.repo.untracked), pal().sand)]));
+                    if self.repo.worktrees.len() > 1 { v.push(Line::from(s(format!("{} worktrees", self.repo.worktrees.len()), pal().sand))) }
+                } else { v.push(Line::from(s("not a git repository".into(), pal().dim))) }
                 v.push(Line::default());
-                if self.repo.is_repo && self.repo.files.is_empty() { v.push(Line::from(s("working tree clean".into(), SAGE))) }
+                if self.repo.is_repo && self.repo.files.is_empty() { v.push(Line::from(s("working tree clean".into(), pal().sage))) }
                 let sel = self.sel(k);
                 for (i, (xy, f)) in self.repo.files.iter().enumerate().skip((sel + 6).saturating_sub(r.height as usize)) {
                     let hot = self.touched.iter().any(|(p, t)| p.ends_with(f.as_str()) && self.now - t.0 < 4.0);
-                    v.push(Line::from(vec![s(if i == sel && self.focus == k { "› ".into() } else { "  ".into() }, CLAY), s(format!("{xy} "), if xy == "??" { SKY } else { GOLD }), s(cut(f, w.saturating_sub(5)), if hot { CLAY } else { CREAM })]));
+                    v.push(Line::from(vec![s(if i == sel && self.focus == k { "› ".into() } else { "  ".into() }, pal().clay), s(format!("{xy} "), if xy == "??" { pal().sky } else { pal().gold }), s(cut(f, w.saturating_sub(5)), if hot { pal().clay } else { pal().cream })]));
                 }
             }
             Kind::Inspector if self.focus == Kind::Brain => {
                 let i = self.sel(Kind::Brain);
                 let Some(n) = self.brain.nodes.get(i) else { return v };
-                v.push(Line::from(s(if n.path.is_empty() { "project root".into() } else { n.path.clone() }, CREAM)));
-                v.push(Line::from(s(format!("{:?} · {} connections", n.sort, n.deg).to_lowercase(), SAND)));
+                v.push(Line::from(s(if n.path.is_empty() { "project root".into() } else { n.path.clone() }, pal().cream)));
+                v.push(Line::from(s(format!("{:?} · {} connections", n.sort, n.deg).to_lowercase(), pal().sand)));
                 v.push(Line::default());
                 for e in self.brain.edges.iter().filter(|e| (e.a == i || e.b == i) && e.link != Link::Contains).take(r.height as usize) {
                     let (o, way) = if e.a == i { (e.b, e.link.label().to_owned()) } else { (e.a, match e.link { Link::Import => "imported by", Link::Tests => "tested by", _ => "linked from" }.to_owned()) };
-                    v.push(Line::from(vec![s(format!("{way} "), SAND), s(self.brain.nodes[o].path.clone(), CREAM), s(format!("  {}", e.proof), DIM)]));
+                    v.push(Line::from(vec![s(format!("{way} "), pal().sand), s(self.brain.nodes[o].path.clone(), pal().cream), s(format!("  {}", e.proof), pal().dim)]));
                 }
             }
             Kind::Extensions => {
@@ -339,48 +471,84 @@ impl App {
                 let mut group = "";
                 let mut rows: Vec<(bool, Line)> = vec![];
                 for (i, x) in self.exts.iter().enumerate() {
-                    if x.group != group { group = x.group; rows.push((false, Line::from(s(group.into(), CLAY)))) }
+                    if x.group != group { group = x.group; rows.push((false, Line::from(s(group.into(), pal().clay)))) }
                     let on = i == sel && self.focus == k;
-                    rows.push((on, Line::from(vec![s(if on { "› ".into() } else { "  ".into() }, CLAY), s(format!("{} ", x.name), CREAM), s(format!("{} ", x.scope), SKY), s(cut(&x.note, w.saturating_sub(x.name.chars().count() + x.scope.len() + 5)), DIM)])));
+                    let off = self.is_off(x);
+                    rows.push((on, Line::from(vec![s(if on { "› ".into() } else { "  ".into() }, pal().clay), s(if off_key(x.group).is_some() { if off { "○ ".into() } else { "● ".into() } } else { String::new() }, if off { pal().dim } else { pal().sage }), s(format!("{} ", x.name), if off { pal().dim } else { pal().cream }), s(format!("{} ", x.scope), pal().sky), s(cut(if off { "off for this project" } else { &x.note }, w.saturating_sub(x.name.chars().count() + x.scope.len() + 7)), pal().dim)])));
                 }
                 let h = (r.height as usize).saturating_sub(2);
                 let skip = rows.iter().position(|x| x.0).map_or(0, |p| (p + 3).saturating_sub(h));
                 v.extend(rows.into_iter().skip(skip).take(h).map(|x| x.1));
                 while v.len() <= h { v.push(Line::default()) }
-                v.push(Line::from(s(cut("Enter opens it · n new skill · found on disk, not a list of what is loaded", w), DIM)));
+                v.push(Line::from(s(cut("space on/off (Ctrl+Space C applies) · Enter opens · n new skill", w), pal().dim)));
             }
             Kind::Inspector => {
                 let Some(a) = self.state.agents.get(self.sel(Kind::Network)) else { return v };
                 let end = a.end.unwrap_or_else(server::now_ms);
-                v.push(Line::from(s(a.title.clone(), CREAM).patch_style(Style::new().add_modifier(Modifier::BOLD))));
-                v.push(Line::from(s(format!("{} · {}", a.kind, model_name(a.model.as_deref())), SAND)));
-                v.push(Line::from(vec![s(format!("{} {}", a.st.glyph(), a.st.label()), st_color(a.st)), s(if a.start > 0 { format!("  {}", span(end.saturating_sub(a.start))) } else { String::new() }, DIM)]));
-                if !a.doing.is_empty() { v.push(Line::from(s(a.doing.clone(), CLAY))) }
-                if let Some(t) = &a.result { v.push(Line::default()); v.push(Line::from(s(t.clone(), CREAM))) }
-                if !a.files.is_empty() { v.push(Line::default()); v.push(Line::from(s("files it edited".into(), DIM))); for f in a.files.iter().rev().take(6) { v.push(Line::from(s(cut(f.strip_prefix(&*self.cwd.to_string_lossy()).unwrap_or(f).trim_start_matches('/'), w), GOLD))) } }
-                if !a.log.is_empty() { v.push(Line::default()); for (_, l) in a.log.iter().rev().take(r.height as usize) { v.push(Line::from(s(cut(l, w), SAND))) } }
+                v.push(Line::from(s(a.title.clone(), pal().cream).patch_style(Style::new().add_modifier(Modifier::BOLD))));
+                v.push(Line::from(s(format!("{} · {}", a.kind, model_name(a.model.as_deref())), pal().sand)));
+                v.push(Line::from(vec![s(format!("{} {}", a.st.glyph(), a.st.label()), st_color(a.st)), s(if a.start > 0 { format!("  {}", span(end.saturating_sub(a.start))) } else { String::new() }, pal().dim)]));
+                if !a.doing.is_empty() { v.push(Line::from(s(a.doing.clone(), pal().clay))) }
+                if let Some(t) = &a.result { v.push(Line::default()); v.push(Line::from(s(t.clone(), pal().cream))) }
+                if !a.files.is_empty() { v.push(Line::default()); v.push(Line::from(s("files it edited".into(), pal().dim))); for f in a.files.iter().rev().take(6) { v.push(Line::from(s(cut(f.strip_prefix(&*self.cwd.to_string_lossy()).unwrap_or(f).trim_start_matches('/'), w), pal().gold))) } }
+                if !a.log.is_empty() { v.push(Line::default()); for (_, l) in a.log.iter().rev().take(r.height as usize) { v.push(Line::from(s(cut(l, w), pal().sand))) } }
             }
             Kind::Timeline => {
                 let (n, sel) = (self.state.timeline.len(), self.sel(k));
-                if n == 0 { v.push(Line::from(s("Events appear here once Claude starts working.".into(), DIM))) }
+                if n == 0 { v.push(Line::from(s("Events appear here once Claude starts working.".into(), pal().dim))) }
                 let t0 = self.state.timeline.first().map_or(0, |e| e.ts);
                 for e in self.state.timeline.iter().rev().skip(sel).take(r.height as usize) {
-                    let c = match e.kind.as_str() { "PermissionRequest" => GOLD, "PostToolUseFailure" | "StopFailure" => ROSE, "SubagentStart" | "SubagentStop" => SKY, "Stop" | "TaskCompleted" => SAGE, "UserPromptSubmit" => CLAY, _ => SAND };
+                    let c = match e.kind.as_str() { "PermissionRequest" => pal().gold, "PostToolUseFailure" | "StopFailure" => pal().rose, "SubagentStart" | "SubagentStop" => pal().sky, "Stop" | "TaskCompleted" => pal().sage, "UserPromptSubmit" => pal().clay, _ => pal().sand };
                     let what = e.text.clone().or_else(|| e.path.as_ref().map(|p| p.strip_prefix(&*self.cwd.to_string_lossy()).unwrap_or(p).trim_start_matches('/').to_owned())).unwrap_or_default();
-                    v.push(Line::from(vec![s(format!("{:>7} ", span(e.ts - t0)), DIM), s(format!("{} ", e.tool.clone().filter(|_| e.kind.contains("Tool")).unwrap_or(e.kind.clone())), c), s(cut(&what, w.saturating_sub(24)), CREAM)]));
+                    v.push(Line::from(vec![s(format!("{:>7} ", span(e.ts - t0)), pal().dim), s(format!("{} ", e.tool.clone().filter(|_| e.kind.contains("Tool")).unwrap_or(e.kind.clone())), c), s(cut(&what, w.saturating_sub(24)), pal().cream)]));
                 }
             }
             Kind::Tasks => {
-                if self.state.tasks.is_empty() { v.push(Line::from(s("Claude has not created tasks in this session.".into(), DIM))) }
-                if !self.state.checks.is_empty() { let now = server::now_ms(); for c in self.state.checks.iter().rev().take(6) { v.push(Line::from(vec![{ let (t, col) = match c.ok { Some(true) => ("✓ passed ", SAGE), Some(false) => ("✗ failed ", ROSE), None => ("· ran ", SAND) }; s(t.into(), col) }, s(format!("{} ", c.name), CREAM), s(ago((now.saturating_sub(c.ts) / 1000) as i64), DIM)])) } v.push(Line::default()) }
-                for t in &self.state.tasks { v.push(Line::from(vec![s(if t.done { "✓ ".into() } else { "○ ".into() }, if t.done { SAGE } else { CLAY }), s(cut(&t.title, w.saturating_sub(2)), if t.done { DIM } else { CREAM })])) }
+                if !self.state.queue.is_empty() {
+                    v.push(Line::from(s(format!("Queued prompts ({}) · d removes · u adds", self.state.queue.len()), pal().gold)));
+                    for (i, q) in self.state.queue.iter().enumerate() { let on = i == self.sel(k) && self.focus == k; v.push(Line::from(vec![s(if on { "› ".into() } else { "  ".into() }, pal().clay), s(format!("{}. ", i + 1), pal().dim), s(cut(q, w.saturating_sub(6)), if on { pal().clay } else { pal().cream })])) }
+                    v.push(Line::default());
+                }
+                if self.state.tasks.is_empty() { v.push(Line::from(s("Claude has not created tasks in this session.".into(), pal().dim))) }
+                if !self.state.checks.is_empty() { let now = server::now_ms(); for c in self.state.checks.iter().rev().take(6) { v.push(Line::from(vec![{ let (t, col) = match c.ok { Some(true) => ("✓ passed ", pal().sage), Some(false) => ("✗ failed ", pal().rose), None => ("· ran ", pal().sand) }; s(t.into(), col) }, s(format!("{} ", c.name), pal().cream), s(ago((now.saturating_sub(c.ts) / 1000) as i64), pal().dim)])) } v.push(Line::default()) }
+                for t in &self.state.tasks { v.push(Line::from(vec![s(if t.done { "✓ ".into() } else { "○ ".into() }, if t.done { pal().sage } else { pal().clay }), s(cut(&t.title, w.saturating_sub(2)), if t.done { pal().dim } else { pal().cream })])) }
             }
             Kind::Diff => {
-                if self.diff.1.is_empty() { v.push(Line::from(s("Select a commit in Git or a file in Workspace.".into(), DIM))) }
+                if self.diff.1.is_empty() { v.push(Line::from(s("Select a commit in Git or a file in Workspace.".into(), pal().dim))) }
                 for l in self.diff.1.iter().skip(self.sel(k)).take(r.height as usize) {
-                    let c = if l.starts_with("@@") { SKY } else if l.starts_with("diff ") || l.starts_with("+++") || l.starts_with("---") { GOLD } else if l.starts_with('+') { SAGE } else if l.starts_with('-') { ROSE } else { CREAM };
+                    let c = if l.starts_with("@@") { pal().sky } else if l.starts_with("diff ") || l.starts_with("+++") || l.starts_with("---") { pal().gold } else if l.starts_with('+') { pal().sage } else if l.starts_with('-') { pal().rose } else { pal().cream };
                     v.push(Line::from(s(cut(l, w), c)));
                 }
+            }
+            Kind::Processes => {
+                let sn = &self.snap;
+                if sn.procs.is_empty() { v.push(Line::from(s(if self.demo { "Demo session: no Claude process to watch.".into() } else { "Waiting for Claude's process…".into() }, pal().dim))); return v }
+                let spark: String = self.cpu.iter().rev().take(w.saturating_sub(24)).rev().map(|c| SPARK[((c / 100.0).min(1.0) * 7.0).round() as usize]).collect();
+                v.push(Line::from(vec![s(format!("{} processes  ", sn.procs.len()), pal().cream), s(format!("CPU {:.0}%  ", sn.cpu), pal().clay), s(format!("RAM {:.0} MB", sn.mb), pal().sky)]));
+                v.push(Line::from(s(spark, pal().clay)));
+                v.push(Line::default());
+                let sel = self.sel(k);
+                let h = (r.height as usize).saturating_sub(5);
+                for (i, p) in sn.procs.iter().enumerate().skip((sel + 3).saturating_sub(h)).take(h) {
+                    let on = i == sel && self.focus == k;
+                    let pad = "  ".repeat(p.depth.min(6));
+                    let hot = if p.cpu > 50.0 { pal().rose } else if p.cpu > 5.0 { pal().gold } else { pal().sand };
+                    v.push(Line::from(vec![s(if on { "› ".into() } else { "  ".into() }, pal().clay), s(format!("{:>4.0}% {:>5.0}M ", p.cpu, p.mb), hot), s(format!("{pad}{} ", p.name), if on { pal().clay } else { pal().cream }), s(cut(&p.cmd, w.saturating_sub(16 + pad.len() + p.name.len())), pal().dim)]));
+                }
+                while v.len() < r.height as usize - 1 { v.push(Line::default()) }
+                v.push(Line::from(s(cut("x stops the selected process (asks first) · Claude's own children only", w), pal().dim)));
+            }
+            Kind::Tray => {
+                if self.tray.is_empty() { for l in ["Files and images waiting to go to Claude.", "", "a  add a file      v  paste an image", "drop or paste paths here", "Enter puts them in Claude's prompt", "Also: a in Workspace and Brain"] { v.push(Line::from(s(l.into(), pal().dim))) } return v }
+                let sel = self.sel(k);
+                for (i, f) in self.tray.iter().enumerate() {
+                    let on = i == sel && self.focus == k;
+                    let rel = f.strip_prefix(&self.cwd).unwrap_or(f).to_string_lossy().into_owned();
+                    let sz = std::fs::metadata(f).map(|m| size_of(m.len())).unwrap_or_default();
+                    v.push(Line::from(vec![s(if on { "› ".into() } else { "  ".into() }, pal().clay), s(cut(&rel, w.saturating_sub(12)), if on { pal().clay } else { pal().cream }), s(format!("  {sz}"), pal().dim)]));
+                }
+                v.push(Line::default());
+                v.push(Line::from(s(cut("Enter → Claude's prompt · d remove · c clear · a add · v image", w), pal().dim)));
             }
             Kind::Claude | Kind::Network | Kind::Git | Kind::Brain => {}
         }
@@ -428,13 +596,13 @@ impl App {
             let Some(p) = a.parent.as_ref().and_then(|p| boxes.iter().find(|x| st.agents[x.0].id == *p)) else { continue };
             let w = wire(&p.1, b, *i);
             let grow = ease((self.now - self.seen.get(&a.id).copied().unwrap_or(-9.0)) / 0.8);
-            let c = mix(LINE, st_color(a.st), if a.st == St::Running { 0.75 } else { 0.4 });
+            let c = mix(pal().line, st_color(a.st), if a.st == St::Running { 0.75 } else { 0.4 });
             let mut last = w[0];
             for s in 1..=24 { let t = s as f32 / 24.0; if t > grow { break } let q = at(w, t); cv.line(last, q, 2.0, c, 1.0); last = q }
             for pulse in self.pulses.iter().filter(|x| x.agent == a.id) { // real delegation or result, travelling in its real direction
                 let t = (self.now - pulse.at) / 5.0;
-                for tail in 0..7 { let t = t - tail as f32 * 0.018; if (0.0..=1.0).contains(&t) { let e = ease(t); let q = at(w, if pulse.down { e } else { 1.0 - e }); let f = 1.0 - tail as f32 / 7.0; let c = if pulse.down { CLAY } else { SAGE };
-                    if tail == 0 { cv.glow(q.0, q.1, 13.0, c, 0.7) } cv.dot(q.0, q.1, 1.2 + 2.2 * f, mix(c, CREAM, 0.5 * f), f) } }
+                for tail in 0..7 { let t = t - tail as f32 * 0.018; if (0.0..=1.0).contains(&t) { let e = ease(t); let q = at(w, if pulse.down { e } else { 1.0 - e }); let f = 1.0 - tail as f32 / 7.0; let c = if pulse.down { pal().clay } else { pal().sage };
+                    if tail == 0 { cv.glow(q.0, q.1, 13.0, c, 0.7) } cv.dot(q.0, q.1, 1.2 + 2.2 * f, mix(c, pal().cream, 0.5 * f), f) } }
             }
         }
         self.nodes.clear();
@@ -445,7 +613,7 @@ impl App {
             let breath = if self.calm { 0.5 } else { 0.5 + 0.5 * (self.now * 1.57 + *i as f32).sin() };
             if matches!(a.st, St::Running | St::Waiting) { cv.halo(&mut self.halos, x, y, w, h, c, (0.35 + 0.65 * breath) * grow) }
             let on = self.sel(Kind::Network) == *i;
-            cv.card(x + 1.0, y + 1.0, w - 2.0, h - 2.0, 9.0, (mix([38, 34, 30], c, if a.st == St::Running { 0.14 } else { 0.05 }), grow), (if on { CREAM } else { mix(LINE, c, 0.75) }, grow));
+            cv.card(x + 1.0, y + 1.0, w - 2.0, h - 2.0, 9.0, (mix(pal().card, c, if a.st == St::Running { 0.14 } else { 0.05 }), grow), (if on { pal().cream } else { mix(pal().line, c, 0.75) }, grow));
             let t = self.now + *i as f32 * 1.3;
             let pose = match a.st {
                 St::Running if !self.calm => Pose { arms: ((t * 2.5) as i8 % 2, ((t * 2.5) as i8 + 1) % 2), look: ((t * 0.6) as i8 % 3) - 1, eyes: if t % 4.1 > 3.95 { mascot::Eyes::Shut } else { mascot::Eyes::Open }, ..Pose::default() },
@@ -458,12 +626,12 @@ impl App {
                 let tx = b.x + ((6.0 + sc * mascot::W as f32) / cw).ceil() as u16;
                 let tw = b.right().saturating_sub(tx + 1) as usize;
                 let doing = if a.doing.is_empty() { a.st.label().to_owned() } else { a.doing.clone() };
-                let rows = if tree { vec![(cut(&a.title, tw), CREAM), (cut(&model_name(a.model.as_deref()), tw), SAND), (cut(&format!("{} {}", a.st.glyph(), doing), tw), c)] } else { vec![(cut(&a.title, tw), CREAM), (cut(&format!("{} {} · {}", a.st.glyph(), model_name(a.model.as_deref()), doing), tw), c)] };
+                let rows = if tree { vec![(cut(&a.title, tw), pal().cream), (cut(&model_name(a.model.as_deref()), tw), pal().sand), (cut(&format!("{} {}", a.st.glyph(), doing), tw), c)] } else { vec![(cut(&a.title, tw), pal().cream), (cut(&format!("{} {} · {}", a.st.glyph(), model_name(a.model.as_deref()), doing), tw), c)] };
                 for (k, (t, c)) in rows.into_iter().enumerate() { buf.set_string(tx, b.y + k as u16 + tree as u16, t, Style::new().fg(cell(c))); }
             }
             self.nodes.push((*b, *i));
         }
-        if n == 1 && r.height > 9 { buf.set_string(r.x + 1, r.bottom() - 1, cut("Subagents will branch out from here when Claude starts them.", r.width as usize - 2), Style::new().fg(cell(DIM))); }
+        if n == 1 && r.height > 9 { buf.set_string(r.x + 1, r.bottom() - 1, cut("Subagents will branch out from here when Claude starts them.", r.width as usize - 2), Style::new().fg(cell(pal().dim))); }
     }
 
     fn brain_input(&mut self, k: KeyCode) -> bool {
@@ -493,7 +661,7 @@ impl App {
     /// With `paint` off only labels are drawn; the picture on screen is still right.
     fn brain(&mut self, r: Rect, buf: &mut Buffer, cv: &mut Canvas, paint: bool) {
         let n = self.brain.nodes.len();
-        if n == 0 { buf.set_string(r.x + 1, r.y, "Reading the project…", Style::new().fg(cell(DIM))); return }
+        if n == 0 { buf.set_string(r.x + 1, r.y, "Reading the project…", Style::new().fg(cell(pal().dim))); return }
         let (w, h) = (r.width as f32 * self.cw, r.height as f32 * self.ch);
         // Fit the settled graph, then apply the user's zoom and pan.
         let side = |f: fn(&brain::Node) -> f32| self.brain.nodes.iter().map(f).fold((f32::MAX, f32::MIN), |m, v| (m.0.min(v), m.1.max(v)));
@@ -509,18 +677,18 @@ impl App {
         let thin = (170.0 / self.brain.edges.len().max(1) as f32).sqrt().clamp(0.28, 1.0);
         if paint { for e in &self.brain.edges {
             let on = (e.a == sel || e.b == sel) && self.focus == Kind::Brain;
-            let (c, a) = match e.link { Link::Contains => (LINE, 0.8), Link::Import => (CLAY, 0.30), Link::Mention => (SKY, 0.34), Link::Tests => (SAGE, 0.5) };
+            let (c, a) = match e.link { Link::Contains => (pal().line, 0.8), Link::Import => (pal().clay, 0.30), Link::Mention => (pal().sky, 0.34), Link::Tests => (pal().sage, 0.5) };
             if !self.edges_on(e.link) && e.link != Link::Contains { continue }
             let (q, t) = (p[e.a], p[e.b]);
             let m = ((q.0 + t.0) / 2.0 + (t.1 - q.1) * 0.10, (q.1 + t.1) / 2.0 - (t.0 - q.0) * 0.10);
             if e.link == Link::Contains { cv.line(q, t, 1.0, c, if on { 1.0 } else { a }) } else { cv.curve([q, m, m, t], if on { 1.8 } else { 1.1 }, c, if on { 0.95 } else { a * thin }) }
         }
         for (i, q) in self.brain.nodes.iter().enumerate() {
-            let c = match q.sort { Sort::Dir => SAND, Sort::Code => CLAY, Sort::Doc => SKY, Sort::Test => SAGE, Sort::Config => GOLD, Sort::Other => DIM };
+            let c = match q.sort { Sort::Dir => pal().sand, Sort::Code => pal().clay, Sort::Doc => pal().sky, Sort::Test => pal().sage, Sort::Config => pal().gold, Sort::Other => pal().dim };
             let rad = (2.2 + (q.deg as f32).sqrt() * 0.9).min(9.0) * z.clamp(0.7, 1.5);
-            if let Some((f, write)) = hot.get(&q.path) { let c = if *write { CLAY } else { SKY }; cv.glow(p[i].0, p[i].1, 16.0 + 22.0 * f, c, 0.85 * f); cv.ring(p[i].0, p[i].1, rad + 5.0 * f, 1.5, CREAM, *f) }
+            if let Some((f, write)) = hot.get(&q.path) { let c = if *write { pal().clay } else { pal().sky }; cv.glow(p[i].0, p[i].1, 16.0 + 22.0 * f, c, 0.85 * f); cv.ring(p[i].0, p[i].1, rad + 5.0 * f, 1.5, pal().cream, *f) }
             if q.sort == Sort::Dir { cv.ring(p[i].0, p[i].1, rad, 1.6, c, 0.9) } else { cv.dot(p[i].0, p[i].1, rad, c, 0.95) }
-            if i == sel { cv.ring(p[i].0, p[i].1, rad + 4.0, 1.6, CREAM, 1.0) }
+            if i == sel { cv.ring(p[i].0, p[i].1, rad + 4.0, 1.6, pal().cream, 1.0) }
         }
         // An agent stands at the file its last tool call named.
         for (k, a) in self.state.agents.iter().enumerate().filter(|a| matches!(a.1.st, St::Running | St::Waiting)) {
@@ -544,15 +712,15 @@ impl App {
             let b = Rect::new(cx + 2, cy, name.chars().count() as u16, 1);
             let room = Rect::new(b.x.saturating_sub(1), b.y, b.width + 2, 1);
             if b.right() > r.right() || taken.iter().any(|t| t.intersects(room)) { continue }
-            buf.set_string(b.x, b.y, &name, Style::new().fg(cell(if i == sel || (near.contains(&i) && self.focus == Kind::Brain) { CREAM } else { SAND })));
+            buf.set_string(b.x, b.y, &name, Style::new().fg(cell(if i == sel || (near.contains(&i) && self.focus == Kind::Brain) { pal().cream } else { pal().sand })));
             taken.push(room); left -= 1;
         }
         let hid = if self.brain.hidden > 0 { format!(" · {} more files not drawn", self.brain.hidden) } else { String::new() };
-        buf.set_string(r.x + 1, r.bottom() - 1, cut(&format!("{}{hid} · t layer  / find  +- zoom  @ mention  Enter open", ["all links", "imports", "doc links", "tests"][self.layer]), r.width as usize - 2), Style::new().fg(cell(DIM)));
+        buf.set_string(r.x + 1, r.bottom() - 1, cut(&format!("{}{hid} · t layer  / find  +- zoom  @ mention  a tray  Enter open", ["all links", "imports", "doc links", "tests"][self.layer]), r.width as usize - 2), Style::new().fg(cell(pal().dim)));
     }
 
     fn graph(&mut self, r: Rect, buf: &mut Buffer, cv: &mut Canvas) {
-        if !self.repo.is_repo { buf.set_string(r.x + 1, r.y, "not a git repository", Style::new().fg(cell(DIM))); return }
+        if !self.repo.is_repo { buf.set_string(r.x + 1, r.y, "not a git repository", Style::new().fg(cell(pal().dim))); return }
         let (cw, ch) = (self.cw, self.ch);
         let (top, sel) = (self.git_top(r), self.sel(Kind::Git));
         let lanes = self.repo.commits.iter().skip(top).take(r.height as usize).flat_map(|c| c.edges.iter().map(|e| e.0.max(e.1)).chain([c.lane])).max().unwrap_or(0).min(9);
@@ -565,36 +733,50 @@ impl App {
         let pulse = if self.calm { 0.5 } else { 0.5 + 0.5 * (self.now * 1.4).sin() };
         if top == 0 { // row 0 is the working tree, never a commit
             let l = head.map_or(0, |h| self.repo.commits[h].lane);
-            if dirty > 0 { cv.ring(x(l), y(0), 3.6, 1.5, GOLD, 0.6 + 0.4 * pulse); if head == Some(0) { for k in 0..3 { let a = y(0) + 5.0 + k as f32 * 4.0; cv.line((x(l), a), (x(l), a + 1.5), 1.5, GOLD, 0.6) } } }
+            if dirty > 0 { cv.ring(x(l), y(0), 3.6, 1.5, pal().gold, 0.6 + 0.4 * pulse); if head == Some(0) { for k in 0..3 { let a = y(0) + 5.0 + k as f32 * 4.0; cv.line((x(l), a), (x(l), a + 1.5), 1.5, pal().gold, 0.6) } } }
             let t = if dirty > 0 { format!("{dirty} uncommitted on {}", self.repo.branch) } else { format!("{} · clean", self.repo.branch) };
-            buf.set_string(tx, r.y, cut(&t, r.right().saturating_sub(tx) as usize), Style::new().fg(cell(if dirty > 0 { GOLD } else { SAGE })));
+            buf.set_string(tx, r.y, cut(&t, r.right().saturating_sub(tx) as usize), Style::new().fg(cell(if dirty > 0 { pal().gold } else { pal().sage })));
         }
         for (i, c) in self.repo.commits.iter().enumerate().skip(top.saturating_sub(1)).take(r.height as usize + 1) {
             let yy = y(i + 1);
-            for (a, b, l) in &c.edges { let (p, q) = ((x(*a), yy), (x(*b), yy + ch)); cv.curve([p, (p.0, yy + ch * 0.6), (q.0, yy + ch * 0.4), q], 2.0, LANES[l % 6], 0.8) }
+            for (a, b, l) in &c.edges { let (p, q) = ((x(*a), yy), (x(*b), yy + ch)); cv.curve([p, (p.0, yy + ch * 0.6), (q.0, yy + ch * 0.4), q], 2.0, pal().lanes()[l % 6], 0.8) }
         }
         for (i, c) in self.repo.commits.iter().enumerate().skip(top.saturating_sub(1)) {
             let (yy, row) = (y(i + 1), (i + 1).wrapping_sub(top));
             if row >= r.height as usize { if i + 1 > top { break } continue }
-            let (col, xx) = (LANES[c.lane % 6], x(c.lane));
+            let (col, xx) = (pal().lanes()[c.lane % 6], x(c.lane));
             let born = self.born.get(&c.hash).map_or(1.0, |t| ease((self.now - t) / 1.3));
-            if born < 1.0 { cv.glow(xx, yy, 26.0 * born, col, 1.0 - born); cv.ring(xx, yy, 4.0 + 16.0 * born, 1.5, CREAM, 1.0 - born) }
-            if Some(i) == head { cv.glow(xx, yy, 11.0 + 2.0 * pulse, col, 0.35 + 0.25 * pulse); cv.dot(xx, yy, 5.0 * born, col, 1.0); cv.dot(xx, yy, 2.2 * born, BG, 1.0) }
-            else if c.parents.len() > 1 { cv.dot(xx, yy, 4.2 * born, col, 1.0); cv.dot(xx, yy, 2.6 * born, BG, 1.0) } else { cv.dot(xx, yy, 3.7 * born, col, 1.0) }
+            if born < 1.0 { cv.glow(xx, yy, 26.0 * born, col, 1.0 - born); cv.ring(xx, yy, 4.0 + 16.0 * born, 1.5, pal().cream, 1.0 - born) }
+            if Some(i) == head { cv.glow(xx, yy, 11.0 + 2.0 * pulse, col, 0.35 + 0.25 * pulse); cv.dot(xx, yy, 5.0 * born, col, 1.0); cv.dot(xx, yy, 2.2 * born, pal().bg, 1.0) }
+            else if c.parents.len() > 1 { cv.dot(xx, yy, 4.2 * born, col, 1.0); cv.dot(xx, yy, 2.6 * born, pal().bg, 1.0) } else { cv.dot(xx, yy, 3.7 * born, col, 1.0) }
             let (yc, mut cx) = (r.y + row as u16, tx);
             let when = ago(now - c.time);
             let end = r.right().saturating_sub(when.len() as u16 + 1);
-            for f in c.refs.iter().take(2) { let t = cut(&format!(" {} ", f.replace("HEAD -> ", "")), 22); if cx + (t.chars().count() as u16) < end { buf.set_string(cx, yc, &t, Style::new().fg(cell(BG)).bg(cell(if f.starts_with("tag") { GOLD } else { col }))); cx += t.chars().count() as u16 + 1 } }
+            for f in c.refs.iter().take(2) { let t = cut(&format!(" {} ", f.replace("HEAD -> ", "")), 22); if cx + (t.chars().count() as u16) < end { buf.set_string(cx, yc, &t, Style::new().fg(cell(pal().bg)).bg(cell(if f.starts_with("tag") { pal().gold } else { col }))); cx += t.chars().count() as u16 + 1 } }
             let on = i == sel && self.focus == Kind::Git;
-            buf.set_string(cx, yc, cut(&c.subject, end.saturating_sub(cx + 1) as usize), Style::new().fg(cell(if on { CLAY } else { CREAM })).add_modifier(if on { Modifier::BOLD } else { Modifier::empty() }));
-            buf.set_string(end, yc, when, Style::new().fg(cell(DIM)));
+            buf.set_string(cx, yc, cut(&c.subject, end.saturating_sub(cx + 1) as usize), Style::new().fg(cell(if on { pal().clay } else { pal().cream })).add_modifier(if on { Modifier::BOLD } else { Modifier::empty() }));
+            buf.set_string(end, yc, when, Style::new().fg(cell(pal().dim)));
         }
     }
 
-    fn header(&self, buf: &mut Buffer, w: u16) {
+    /// Name, then the other running projects as tabs a click switches to.
+    fn header(&mut self, buf: &mut Buffer, w: u16) {
         let name = self.cwd.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        buf.set_line(1, 0, &Line::from(vec![Span::styled("claudarium", Style::new().fg(cell(CLAY)).add_modifier(Modifier::BOLD)), Span::styled(format!("  {name}"), Style::new().fg(cell(CREAM))),
-            Span::styled(if self.demo { "  DEMO DATA" } else { "" }, Style::new().fg(cell(GOLD)))]), w);
+        buf.set_line(1, 0, &Line::from(vec![Span::styled("claudarium", Style::new().fg(cell(pal().clay)).add_modifier(Modifier::BOLD)), Span::styled(format!("  {name}"), Style::new().fg(cell(pal().cream))),
+            Span::styled(if self.demo { "  DEMO DATA" } else { "" }, Style::new().fg(cell(pal().gold)))]), w);
+        self.tab_hits.clear();
+        let mut x = 15 + name.chars().count() as u16 + if self.demo { 11 } else { 0 };
+        let others: Vec<PathBuf> = self.others.iter().filter(|p| **p != self.cwd).cloned().collect();
+        if others.is_empty() || self.detached { return }
+        buf.set_string(x, 0, "│", Style::new().fg(cell(pal().line))); x += 2;
+        for o in others {
+            let t = format!("● {}", o.file_name().unwrap_or_default().to_string_lossy());
+            let n = t.chars().count() as u16;
+            if x + n + 2 > w.saturating_sub(16) { break }
+            buf.set_string(x, 0, &t, Style::new().fg(cell(pal().sand)));
+            buf.set_string(x, 0, "●", Style::new().fg(cell(pal().sage)));
+            self.tab_hits.push((x, x + n, o)); x += n + 2;
+        }
     }
     fn footer(&self, buf: &mut Buffer, r: Rect) {
         let y = r.height - 1;
@@ -610,8 +792,8 @@ impl App {
         if let Mode::Replay(_) = self.mode { left = vec![format!("Replay of {}: ←/→ step, Home/End jump, space plays, Esc ends", self.tape_name)] }
         if self.now < self.note.1 { left = vec![self.note.0.clone()] }
         let hint = if self.focus == Kind::Claude { "typing goes to Claude   Ctrl+Space menu " } else { "arrows select   Esc Claude   Ctrl+Space menu " };
-        buf.set_string(1, y, cut(&left.join("   "), (r.width as usize).saturating_sub(hint.len() + 3)), Style::new().fg(cell(SAND)));
-        if r.width as usize > hint.len() { buf.set_string(r.width - hint.len() as u16, y, hint, Style::new().fg(cell(DIM))); }
+        buf.set_string(1, y, cut(&left.join("   "), (r.width as usize).saturating_sub(hint.len() + 3)), Style::new().fg(cell(pal().sand)));
+        if r.width as usize > hint.len() { buf.set_string(r.width - hint.len() as u16, y, hint, Style::new().fg(cell(pal().dim))); }
     }
 
     /// Draw cells into `buf` and graphics escapes into `gfx`.
@@ -627,7 +809,7 @@ impl App {
         for (k, r) in self.areas.clone() {
             let on = k == self.focus;
             let title = match (&replay, k) { (Some((n, s)), Kind::Network) => format!(" Agents · REPLAY {n}/{} · {} working ", self.tape.len(), s.active()), _ => { let t = self.layout.tabs(k); if t.len() > 1 && self.max.is_none() { format!(" {} ", t.iter().map(|x| if *x == k { format!("▸{}", x.title()) } else { x.title().into() }).collect::<Vec<_>>().join("  ")) } else { format!(" {} ", k.title()) } } };
-            Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(cell(if on { CLAY } else { LINE }))).title(Span::styled(title, Style::new().fg(cell(if on { CREAM } else { SAND })))).render(r, buf);
+            Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(cell(if on { pal().clay } else { pal().line }))).title(Span::styled(title, Style::new().fg(cell(if on { pal().cream } else { pal().sand })))).render(r, buf);
             let inner = Rect::new(r.x + 1, r.y + 1, r.width - 2, r.height - 2);
             match k {
                 Kind::Claude => { term::draw(self.vt.screen(), inner, buf); let (y, x) = self.vt.screen().cursor_position(); if on && !overlay && self.vt.screen().scrollback() == 0 && !self.vt.screen().hide_cursor() && x < inner.width && y < inner.height { cur = Some(Position::new(inner.x + x, inner.y + y)) } }
@@ -647,6 +829,29 @@ impl App {
                         transmit(gfx, &cv.pm, id, self.n, "T,C=1,z=-1073741830,p=1"); self.frames.insert(id, (inner, cv.pm.take()));
                     }
                 },
+                Kind::Tray => {
+                    let t = Rect::new(inner.x + 1, inner.y, inner.width.saturating_sub(2), inner.height);
+                    let lines = self.lines(k, t);
+                    let rows = lines.len() as u16;
+                    Paragraph::new(lines).render(t, buf);
+                    let room = Rect::new(t.x, t.y + rows + 1, t.width, t.height.saturating_sub(rows + 1));
+                    let Some(f) = self.tray.get(self.sel(Kind::Tray)).cloned().filter(|_| self.kitty && room.height >= 4) else { continue };
+                    if self.thumb.as_ref().map(|t| &t.0) != Some(&f) {
+                        let png = f.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) && std::fs::metadata(&f).is_ok_and(|m| m.len() < 30 << 20);
+                        self.thumb = Some((f.clone(), png.then(|| tiny_skia::Pixmap::load_png(&f).ok()).flatten()));
+                    }
+                    let Some((_, Some(img))) = &self.thumb else { continue };
+                    let Some(mut cv) = Canvas::new(room, self.cw, self.ch, true) else { continue };
+                    let (w, h) = (room.width as f32 * self.cw, room.height as f32 * self.ch);
+                    let sc = (w / img.width() as f32).min(h / img.height() as f32).min(1.0);
+                    cv.card(0.5, 0.5, img.width() as f32 * sc + 7.0, img.height() as f32 * sc + 7.0, 6.0, (pal().card, 1.0), (pal().line, 1.0));
+                    cv.image(img, 4.0, 4.0, (sc * (1.0 - 8.0 / w.max(h))).max(0.01));
+                    let id = 100 + k as u32; used.push(id);
+                    if self.frames.get(&id).is_some_and(|f| f.0 == room && f.1 == cv.pm.data()) { continue }
+                    self.n += 1;
+                    let _ = write!(gfx, "\x1b[{};{}H", room.y + 1, room.x + 1);
+                    transmit(gfx, &cv.pm, id, self.n, "T,C=1,z=-1073741830,p=1"); self.frames.insert(id, (room, cv.pm.take()));
+                }
                 _ => { let t = Rect::new(inner.x + 1, inner.y, inner.width.saturating_sub(2), inner.height); Paragraph::new(self.lines(k, t)).wrap(Wrap { trim: false }).render(t, buf) }
             }
         }
@@ -665,18 +870,23 @@ impl App {
             let r = Rect::new((size.width - w) / 2, (size.height - h) / 3, w, h);
             let hits = p.hits();
             let room = h as usize - 4;
-            let mut v = vec![Line::from(vec![Span::styled("› ", Style::new().fg(cell(CLAY))), Span::styled(format!("{}▏", p.query), Style::new().fg(cell(CREAM)))]), Line::default()];
-            if hits.is_empty() { v.push(Line::styled(match p.kind { Use::Skill => "lowercase letters, digits and dashes", Use::Prompt => "one prompt per line in ~/.local/state/claudarium/prompts.txt", _ => "nothing matches" }, Style::new().fg(cell(DIM)))) }
-            for (i, t) in hits.iter().enumerate().skip((p.sel + 1).saturating_sub(room)).take(room) { v.push(Line::styled(cut(t, w as usize - 4), Style::new().fg(cell(if i == p.sel { CLAY } else { CREAM })))) }
+            let mut v = vec![Line::from(vec![Span::styled("› ", Style::new().fg(cell(pal().clay))), Span::styled(format!("{}▏", p.query), Style::new().fg(cell(pal().cream)))]), Line::default()];
+            if hits.is_empty() { v.push(Line::styled(match p.kind { Use::Skill => "lowercase letters, digits and dashes", Use::Prompt => "one prompt per line in ~/.local/state/claudarium/prompts.txt", _ => "nothing matches" }, Style::new().fg(cell(pal().dim)))) }
+            for (i, t) in hits.iter().enumerate().skip((p.sel + 1).saturating_sub(room)).take(room) { v.push(Line::styled(cut(t, w as usize - 4), Style::new().fg(cell(if i == p.sel { pal().clay } else { pal().cream })))) }
             Clear.render(r, buf);
-            return Paragraph::new(v).style(Style::new().bg(cell(SHEET))).block(Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(cell(CLAY))).title(format!(" {} ", p.title))).render(r, buf);
+            return Paragraph::new(v).style(Style::new().bg(cell(pal().sheet))).block(Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(cell(pal().clay))).title(format!(" {} ", p.title))).render(r, buf);
         }
-        let rows: Vec<(String, String)> = if let Mode::Add(_) = self.mode { Kind::ALL.iter().enumerate().map(|(i, k)| (i.to_string(), format!("{}{}", k.title(), if self.layout.has(*k) { "  (open)" } else { "" }))).collect() } else { MENU.iter().map(|m| (m.0.into(), m.1.into())).collect() };
-        let (w, h) = (76.min(size.width), (rows.len() as u16 + 2).min(size.height));
+        let rows: Vec<(String, String)> = if let Mode::Add(_) = self.mode { Kind::ALL.iter().enumerate().map(|(i, k)| (Kind::KEYS[i..i + 1].to_owned(), format!("{}{}", k.title(), if self.layout.has(*k) { "  (open)" } else { "" }))).collect() } else { MENU.iter().map(|m| (m.0.into(), m.1.into())).collect() };
+        // Two columns when one would not fit the height.
+        let two = rows.len() as u16 + 2 > size.height && size.width >= 110;
+        let per = if two { rows.len().div_ceil(2) } else { rows.len() };
+        let (w, h) = ((if two { 140 } else { 76 }).min(size.width), (per as u16 + 2).min(size.height));
         let r = Rect::new((size.width - w) / 2, (size.height - h) / 2, w, h);
         Clear.render(r, buf);
-        Paragraph::new(rows.into_iter().map(|(k, t)| Line::from(vec![Span::styled(format!("{k:>5}  "), Style::new().fg(cell(CLAY)).add_modifier(Modifier::BOLD)), Span::styled(t, Style::new().fg(cell(CREAM)))])).collect::<Vec<_>>())
-            .style(Style::new().bg(cell(SHEET))).block(Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(cell(CLAY))).title(format!(" {} ", self.focus.title()))).render(r, buf);
+        let col = (w as usize - 2) / if two { 2 } else { 1 };
+        let item = |(k, t): &(String, String)| vec![Span::styled(format!("{k:>5}  "), Style::new().fg(cell(pal().clay)).add_modifier(Modifier::BOLD)), Span::styled(format!("{:<1$}", cut(t, col.saturating_sub(8)), col.saturating_sub(7)), Style::new().fg(cell(pal().cream)))];
+        Paragraph::new((0..per).map(|i| Line::from([rows.get(i), if two { rows.get(i + per) } else { None }].into_iter().flatten().flat_map(item).collect::<Vec<_>>())).collect::<Vec<_>>())
+            .style(Style::new().bg(cell(pal().sheet))).block(Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(cell(pal().clay))).title(format!(" {} ", self.focus.title()))).render(r, buf);
     }
 
     /// Residents walk along panel tops, never on a ledge whose space above belongs to Claude's terminal.
@@ -743,6 +953,8 @@ fn connect(sock: &Path) -> Result<(UnixStream, Receiver<ToClient>)> {
 
 pub fn run(cwd: PathBuf, sock: &Path, panel: Option<Kind>, start: Option<Node>) -> Result<()> {
     let (conn, rx) = connect(sock)?;
+    if let Some(t) = std::env::var("CLAUDARIUM_THEME").ok().or_else(|| prefs()["theme"].as_str().map(Into::into)) { set_theme(&t); }
+    let root = Arc::new(AtomicU32::new(0));
     let kitty = std::env::var_os("KITTY_WINDOW_ID").is_some() && std::env::var_os("SSH_CONNECTION").is_none();
     let saved = config().ok().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok());
     let layout = panel.map(Node::Panel).or(start).or(saved).or_else(|| layout::preset("development")).unwrap_or(Node::Panel(Kind::Claude));
@@ -751,36 +963,36 @@ pub fn run(cwd: PathBuf, sock: &Path, panel: Option<Kind>, start: Option<Node>) 
         diff: Default::default(), layout, max: None, focus: panel.unwrap_or(Kind::Claude), mode: Mode::Normal, sel: HashMap::new(), areas: vec![], handles: vec![], drag: None, nodes: vec![], pulses: vec![], seen: HashMap::new(),
         touched: HashMap::new(), pets, show_pets: true, calm: std::env::var_os("CLAUDARIUM_REDUCED_MOTION").is_some(), kitty, cw: 10.0, ch: 20.0, now: 0.0, sprites: HashMap::new(), images: vec![], frames: HashMap::new(), halos: HashMap::new(), n: 0,
         picker: None, events: vec![], tape: vec![], tape_name: String::new(), play: false, play_at: 0.0, own_bg: true, house: None, brain: Brain::default(), brain_was: None, pos: vec![], view: (0.0, 0.0, 1.0), layer: 0, hits: vec![], grab: None, exts: ext::discover(&std::env::home_dir().unwrap_or_default(), &cwd), notify: true, seen_focus: true,
-        note: Default::default(), detached: panel.is_some(), quit: false, cwd: cwd.clone() };
+        note: Default::default(), detached: panel.is_some(), quit: false, cwd: cwd.clone(),
+        rx, repo_rx: git::watch(cwd.clone()), graph_rx: brain::watch(cwd.clone()), fit: None, procs_rx: procs::watch(root.clone()), root, snap: Default::default(), cpu: vec![], armed: None,
+        tray: load_tray(&cwd), thumb: None, off: load_off(&cwd), others: vec![], others_at: -9.0, tab_hits: vec![] };
     sweep();
     let _ = remember(&cwd);
-    let graph = brain::watch(cwd.clone());
-    let repo = git::watch(cwd);
 
     let restore = || { let _ = write!(stdout(), "\x1b_Ga=d,d=A,q=2\x1b\\\x1b]110\x1b\\\x1b]111\x1b\\"); let _ = execute!(stdout(), PopKeyboardEnhancementFlags, DisableMouseCapture, DisableBracketedPaste, DisableFocusChange, terminal::LeaveAlternateScreen, cursor::Show); let _ = terminal::disable_raw_mode(); };
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |p| { restore(); hook(p) }));
     terminal::enable_raw_mode()?;
     execute!(stdout(), terminal::EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste, EnableFocusChange, PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES))?;
-    write!(stdout(), "\x1b]10;#f0e9db\x1b\\\x1b]11;#1b1916\x1b\\")?;
+    write!(stdout(), "{}", colours(true))?;
     let mut t = Terminal::new(CrosstermBackend::new(stdout()))?;
-    let r = main_loop(&mut app, &mut t, &rx, &repo, &graph);
+    let r = main_loop(&mut app, &mut t);
     restore();
     sweep();
     r
 }
 
-fn main_loop(app: &mut App, t: &mut Terminal<CrosstermBackend<std::io::Stdout>>, rx: &Receiver<ToClient>, repo: &Receiver<Repo>, graph: &Receiver<Brain>) -> Result<()> {
+fn main_loop(app: &mut App, t: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> Result<()> {
     let hour = Command::new("date").arg("+%H").output().ok().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<f32>().ok()).unwrap_or(12.0);
-    let (t0, mut last, mut fit) = (Instant::now(), Instant::now(), None);
+    let (t0, mut last) = (Instant::now(), Instant::now());
     while !app.quit {
         app.now = t0.elapsed().as_secs_f32();
         let mut busy = false;
         loop {
-            let m = match rx.try_recv() { Ok(m) => m, Err(TryRecvError::Empty) => break, Err(TryRecvError::Disconnected) => { if app.exited.is_none() { app.exited = Some(None) } break } };
+            let m = match app.rx.try_recv() { Ok(m) => m, Err(TryRecvError::Empty) => break, Err(TryRecvError::Disconnected) => { if app.exited.is_none() { app.exited = Some(None) } break } };
             busy = true;
             match m {
-                ToClient::Info { cols, rows, demo, .. } => { app.demo = demo; app.vt.screen_mut().set_size(server::nz(rows), server::nz(cols)) }
+                ToClient::Info { cols, rows, demo, pid, .. } => { app.demo = demo; app.vt.screen_mut().set_size(server::nz(rows), server::nz(cols)); app.root.store(pid.unwrap_or(0), Ordering::Relaxed) }
                 ToClient::Size(c, r) => app.vt.screen_mut().set_size(server::nz(r), server::nz(c)),
                 ToClient::Pty(b) => if let Ok(b) = B64.decode(b) {
                     app.vt.process(&b);
@@ -790,12 +1002,16 @@ fn main_loop(app: &mut App, t: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
                 ToClient::Ev(e) => app.event(e), ToClient::Live => app.live = true, ToClient::Exit(c) => app.exited = Some(c),
             }
         }
-        for r in repo.try_iter() {
+        let repos: Vec<Repo> = app.repo_rx.try_iter().collect();
+        for r in repos {
             if !app.known.is_empty() { for c in &r.commits { if !app.known.contains(&c.hash) { app.born.insert(c.hash.clone(), app.now); } }
                 if app.born.values().any(|b| *b == app.now) && let Some(f) = app.pets.iter_mut().find(|p| p.who == Who::Ferris) { f.set(Act::Cheer, 3.0) } }
             app.known.extend(r.commits.iter().map(|c| c.hash.clone())); app.repo = r;
         }
-        for b in graph.try_iter() {
+        let graphs: Vec<Brain> = app.graph_rx.try_iter().collect();
+        while let Ok(sn) = app.procs_rx.try_recv() { app.cpu.push(sn.cpu); if app.cpu.len() > 240 { app.cpu.remove(0); } app.snap = sn; }
+        if app.now - app.others_at > 3.0 { app.refresh_others() }
+        for b in graphs {
             let old: HashMap<&str, (f32, f32)> = app.brain.nodes.iter().zip(&app.pos).map(|(n, p)| (n.path.as_str(), *p)).collect();
             let sel = app.brain.nodes.get(app.sel(Kind::Brain)).map(|n| n.path.clone());
             app.pos = b.nodes.iter().map(|n| old.get(n.path.as_str()).copied().unwrap_or((n.x * 0.35, n.y * 0.35))).collect();
@@ -807,7 +1023,7 @@ fn main_loop(app: &mut App, t: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
         for (p, n) in app.pos.iter_mut().zip(&app.brain.nodes) { let d = (n.x - p.0, n.y - p.1); if d.0.abs() + d.1.abs() > 0.4 { p.0 += d.0 * k; p.1 += d.1 * k; gliding = true } else { *p = (n.x, n.y) } }
         let gliding = gliding && app.area(Kind::Brain).is_some();
         if let Ok(s) = terminal::window_size() && s.width > 0 && s.columns > 0 { app.cw = s.width as f32 / s.columns as f32; app.ch = s.height as f32 / s.rows as f32 }
-        if let Mode::Replay(n) = app.mode { if app.play && app.now - app.play_at > 0.35 { app.play_at = app.now; if n < app.tape.len() { app.mode = Mode::Replay(n + 1) } else { app.play = false } } }
+        if let Mode::Replay(n) = app.mode && app.play && app.now - app.play_at > 0.35 { app.play_at = app.now; if n < app.tape.len() { app.mode = Mode::Replay(n + 1) } else { app.play = false } }
         let now = app.now; app.pulses.retain(|p| now - p.at < 5.5);
         let dt = last.elapsed().as_secs_f32().min(0.2); last = Instant::now();
         let night = (hour + app.now / 3600.0) % 24.0 < 6.0;
@@ -826,7 +1042,7 @@ fn main_loop(app: &mut App, t: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
         o.write_all(b"\x1b7")?; o.write_all(&gfx)?; o.write_all(b"\x1b8\x1b[?2026l")?; o.flush()?;
         drop(o);
         let want = app.area(Kind::Claude).map(|r| (r.width, r.height));
-        if want != fit { app.fit_claude(); fit = want }
+        if want != app.fit { app.fit_claude(); app.fit = want }
 
         let lively = !app.calm && (busy || gliding || !app.pulses.is_empty() || app.drag.is_some() || (app.show_pets && !app.detached && app.pets.iter().any(Pet::moving)) || app.born.values().any(|b| now - b < 1.5) || app.seen.values().any(|b| now - b < 1.0));
         let wait = if lively { 33 } else if app.calm { 200 } else if app.state.active() > 0 { 66 } else { 100 };

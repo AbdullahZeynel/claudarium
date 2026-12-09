@@ -2,7 +2,7 @@
 use crate::proto::*;
 use anyhow::{Context, Result, bail};
 use base64::{Engine, prelude::BASE64_STANDARD as B64};
-use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, SlavePty, native_pty_system};
 use serde_json::{Value, json};
 use std::{
     fs, io::{BufRead, BufReader, Read, Write},
@@ -60,6 +60,22 @@ pub fn socket_for(cwd: &Path) -> Result<PathBuf> {
     Ok(run_dir()?.join(project_id(cwd) + ".sock"))
 }
 
+/// The socket of DIR's session, starting a daemon for it first if none runs.
+pub fn ensure(cwd: &Path, claude_args: &[String]) -> Result<PathBuf> {
+    use std::os::unix::process::CommandExt;
+    let sock = socket_for(cwd)?;
+    if UnixStream::connect(&sock).is_err() {
+        let mut c = std::process::Command::new(std::env::current_exe()?);
+        c.arg("serve").arg(cwd).arg("--").args(claude_args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        c.process_group(0).spawn()?;
+        for _ in 0..50 {
+            if UnixStream::connect(&sock).is_ok() { break }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    Ok(sock)
+}
+
 pub fn send(sock: &mut UnixStream, m: &ToServer) -> Result<()> {
     let mut s = serde_json::to_string(m)?;
     s.push('\n');
@@ -93,6 +109,13 @@ struct Hub {
     exited: Option<Option<u32>>,
     cwd: String,
     demo: bool,
+    /// Prompts waiting for Claude to finish its turn.
+    queue: Vec<String>,
+    /// When the main session last finished a turn; None while it works or before its first turn.
+    idle_at: Option<u64>,
+    pid: Option<u32>,
+    /// Bumped on every launch, so the exit of a replaced Claude is not reported.
+    launch_no: u64,
 }
 
 impl Hub {
@@ -113,15 +136,15 @@ impl Hub {
         }
         self.cast(ToClient::Ev(e));
     }
+    fn info(&self) -> ToClient { ToClient::Info { cwd: self.cwd.clone(), cols: self.size.0, rows: self.size.1, demo: self.demo, pid: self.pid } }
     fn join(&mut self) -> Receiver<ToClient> {
         let (tx, rx) = sync_channel(self.events.len() + 4096);
-        let (cols, rows) = self.size;
         let mut screen = Vec::new();
         if self.vt.screen().alternate_screen() {
             screen.extend(b"\x1b[?1049h");
         }
         screen.extend(self.vt.screen().state_formatted().bytes());
-        let _ = tx.try_send(ToClient::Info { cwd: self.cwd.clone(), cols, rows, demo: self.demo });
+        let _ = tx.try_send(self.info());
         let _ = tx.try_send(ToClient::Pty(B64.encode(screen)));
         for e in &self.events {
             let _ = tx.try_send(ToClient::Ev(e.clone()));
@@ -155,7 +178,7 @@ fn read_agent_meta(hub: Shared, transcript: String, agent: String) {
     });
 }
 
-fn serve_client(hub: Shared, stream: UnixStream, input: Arc<Mutex<Box<dyn Write + Send>>>, master: Arc<Mutex<Box<dyn MasterPty + Send>>>, stop: SyncSender<()>) {
+fn serve_client(hub: Shared, stream: UnixStream, input: Arc<Mutex<Box<dyn Write + Send>>>, master: Arc<Mutex<Box<dyn MasterPty + Send>>>, stop: SyncSender<()>, restart: SyncSender<()>) {
     let Ok(mut out) = stream.try_clone() else { return };
     for line in BufReader::new(stream).lines() {
         let Ok(line) = line else { return };
@@ -186,7 +209,10 @@ fn serve_client(hub: Shared, stream: UnixStream, input: Arc<Mutex<Box<dyn Write 
             ToServer::Resize(..) => {}
             ToServer::Hook(v) => if let Some(e) = from_hook(&v) {
                 let meta = (e.kind == "SubagentStart").then(|| Some((v["transcript_path"].as_str()?.to_owned(), e.agent.clone()?))).flatten();
-                hub.lock().unwrap().event(e);
+                let mut h = hub.lock().unwrap();
+                if e.agent.is_none() { match e.kind.as_str() { "Stop" => h.idle_at = Some(now_ms()), "UserPromptSubmit" | "PreToolUse" | "PermissionRequest" | "StopFailure" | "SessionEnd" => h.idle_at = None, _ => {} } }
+                h.event(e);
+                drop(h);
                 if let Some((t, a)) = meta { read_agent_meta(hub.clone(), t, a) }
             },
             ToServer::Status(v) => {
@@ -197,16 +223,40 @@ fn serve_client(hub: Shared, stream: UnixStream, input: Arc<Mutex<Box<dyn Write 
                 }
             }
             ToServer::Stop => { let _ = stop.try_send(()); let _ = out.write_all(b"\n"); }
+            ToServer::Queue(p) => if !p.trim().is_empty() {
+                let mut h = hub.lock().unwrap();
+                h.event(Ev { kind: "Queued".into(), text: Some(brief(&p, 300)), ..Ev::default() });
+                h.queue.push(p);
+            },
+            ToServer::Unqueue(i) => { let mut h = hub.lock().unwrap(); if i < h.queue.len() { h.queue.remove(i); h.event(Ev { kind: "Unqueued".into(), text: Some(i.to_string()), ..Ev::default() }); } }
+            ToServer::Restart => { let _ = restart.try_send(()); }
         }
     }
 }
 
 /// Per-launch settings passed with `claude --settings`. The user's own files are not touched.
+/// Extensions the user turned off in the app, per project: `{"skills": [..], "plugins": [..], "mcp": [..]}`.
+pub fn overrides_path(cwd: &Path) -> Result<PathBuf> { Ok(state_dir()?.join(project_id(cwd)).join("overrides.json")) }
+
+/// Turn the app's off-list into documented settings keys. Seen working with Claude Code 2.1.340
+/// for `skillOverrides` and `deniedMcpServers`; `enabledPlugins` and `disabledMcpjsonServers` follow the settings docs.
+pub fn override_settings(o: &Value) -> serde_json::Map<String, Value> {
+    let names = |k: &str| o[k].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
+    let mut s = serde_json::Map::new();
+    let (sk, pl, mcp) = (names("skills"), names("plugins"), names("mcp"));
+    if !sk.is_empty() { s.insert("skillOverrides".into(), sk.iter().map(|n| (n.clone(), json!("off"))).collect::<serde_json::Map<_, _>>().into()); }
+    if !pl.is_empty() { s.insert("enabledPlugins".into(), pl.iter().map(|n| (n.clone(), json!(false))).collect::<serde_json::Map<_, _>>().into()); }
+    if !mcp.is_empty() { s.insert("disabledMcpjsonServers".into(), json!(mcp)); s.insert("deniedMcpServers".into(), mcp.iter().map(|n| json!({ "serverName": n })).collect()); }
+    s
+}
+
 fn write_settings(dir: &Path, exe: &str) -> Result<PathBuf> {
     let q = format!("'{}'", exe.replace('\'', r"'\''"));
     let hooks: serde_json::Map<String, Value> = HOOKS.iter()
         .map(|h| (h.to_string(), json!([{ "hooks": [{ "type": "command", "command": format!("{q} hook"), "timeout": 3 }] }]))).collect();
     let mut s = json!({ "hooks": hooks });
+    let o = fs::read(dir.join("overrides.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or_default();
+    for (k, v) in override_settings(&o) { s[k] = v }
     let user = std::env::home_dir().and_then(|h| fs::read(h.join(".claude/settings.json")).ok())
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or_default();
     if user["statusLine"].is_null() {
@@ -215,6 +265,31 @@ fn write_settings(dir: &Path, exe: &str) -> Result<PathBuf> {
     let p = dir.join("claude-settings.json");
     fs::write(&p, serde_json::to_vec_pretty(&s)?)?;
     Ok(p)
+}
+
+/// Start Claude on the shared terminal. The exit of an older launch is ignored.
+fn launch(hub: &Shared, slave: &(dyn SlavePty + Send), cmd: CommandBuilder) -> Result<Box<dyn ChildKiller + Send + Sync>> {
+    let mut child = slave.spawn_command(cmd)?;
+    let killer = child.clone_killer();
+    let launch_no = { let mut h = hub.lock().unwrap(); h.launch_no += 1; h.pid = child.process_id(); h.exited = None; h.launch_no };
+    let h = hub.clone();
+    thread::spawn(move || {
+        let code = child.wait().ok().map(|s| s.exit_code());
+        let mut h = h.lock().unwrap();
+        if h.launch_no == launch_no { h.exited = Some(code); h.cast(ToClient::Exit(code)); }
+    });
+    Ok(killer)
+}
+
+/// Arguments for a restart: the same ones, but continuing the latest conversation instead of resuming a fixed one.
+pub fn continue_args(args: &[String]) -> Vec<String> {
+    let mut v = vec![];
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() { "--continue" | "-c" => {} "--resume" | "-r" => { it.next(); } a if a.starts_with("--resume=") => {} _ => v.push(a.clone()) }
+    }
+    v.push("--continue".into());
+    v
 }
 
 /// Run the daemon until the child exits and the last window has gone, or until it is told to stop.
@@ -236,31 +311,29 @@ pub fn serve(cwd: &Path, program: Option<Vec<String>>, claude_args: Vec<String>)
     let exe = std::env::current_exe()?.to_string_lossy().into_owned();
     let (cols, rows) = (100, 30);
     let pair = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })?;
-    let mut cmd = match &program {
-        Some(p) => { let mut c = CommandBuilder::new(&p[0]); c.args(&p[1..]); c }
-        None => {
-            let mut c = CommandBuilder::new("claude");
-            c.arg("--settings"); c.arg(write_settings(&dir, &exe)?); c.args(&claude_args);
-            c
-        }
+    let claude = |args: &[String]| -> Result<CommandBuilder> {
+        let mut c = match &program {
+            Some(p) => { let mut c = CommandBuilder::new(&p[0]); c.args(&p[1..]); c }
+            None => { let mut c = CommandBuilder::new("claude"); c.arg("--settings"); c.arg(write_settings(&dir, &exe)?); c.args(args); c }
+        };
+        c.cwd(cwd);
+        // Started from inside another Claude session (or the desktop app)? Don't inherit its identity.
+        for (k, _) in std::env::vars().filter(|(k, _)| k == "CLAUDECODE" || k.starts_with("CLAUDE_CODE_") || k.starts_with("CLAUDE_AGENT_") || k == "KITTY_WINDOW_ID") { c.env_remove(k); }
+        c.env("TERM", "xterm-256color");
+        c.env("COLORTERM", "truecolor");
+        c.env("CLAUDARIUM_SOCK", &sock);
+        Ok(c)
     };
-    cmd.cwd(cwd);
-    // Started from inside another Claude session (or the desktop app)? Don't inherit its identity.
-    for (k, _) in std::env::vars().filter(|(k, _)| k == "CLAUDECODE" || k.starts_with("CLAUDE_CODE_") || k.starts_with("CLAUDE_AGENT_") || k == "KITTY_WINDOW_ID") {
-        cmd.env_remove(k);
-    }
-    cmd.env("TERM", "xterm-256color");
-    cmd.env("COLORTERM", "truecolor");
-    cmd.env("CLAUDARIUM_SOCK", &sock);
-    let mut child = pair.slave.spawn_command(cmd).context("could not start claude; is it on PATH?")?;
-    drop(pair.slave);
-    let mut killer = child.clone_killer();
+    let hub: Shared = Arc::new(Mutex::new(Hub { clients: vec![], events: vec![], seq: 0, log, size: (cols, rows), exited: None, demo: program.is_some(),
+        vt: vt100::Parser::new_with_callbacks(nz(rows), nz(cols), 0, Replies::default()), cwd: cwd.to_string_lossy().into_owned(), queue: vec![], idle_at: None, pid: None, launch_no: 0 }));
+    // The slave end stays open so a restarted Claude can use the same terminal.
+    let slave = pair.slave;
+    let mut killer = launch(&hub, slave.as_ref(), claude(&claude_args).context("could not start claude; is it on PATH?")?)?;
     let mut reader = pair.master.try_clone_reader()?;
     let input = Arc::new(Mutex::new(pair.master.take_writer()?));
     let master = Arc::new(Mutex::new(pair.master));
-    let hub: Shared = Arc::new(Mutex::new(Hub { clients: vec![], events: vec![], seq: 0, log, size: (cols, rows), exited: None, demo: program.is_some(),
-        vt: vt100::Parser::new_with_callbacks(nz(rows), nz(cols), 0, Replies::default()), cwd: cwd.to_string_lossy().into_owned() }));
     let (stop_tx, stop_rx) = sync_channel(4);
+    let (restart_tx, restart_rx) = sync_channel(4);
 
     let (h, inp) = (hub.clone(), input.clone());
     thread::spawn(move || {
@@ -278,29 +351,76 @@ pub fn serve(cwd: &Path, program: Option<Vec<String>>, claude_args: Vec<String>)
             }
         }
     });
-    let h = hub.clone();
-    thread::spawn(move || {
-        let code = child.wait().ok().map(|s| s.exit_code());
-        let mut h = h.lock().unwrap();
-        h.exited = Some(code);
-        h.cast(ToClient::Exit(code));
-    });
-    let h = hub.clone();
+    let (h, inp) = (hub.clone(), input.clone());
+    let i = input;
     thread::spawn(move || for s in listener.incoming().flatten() {
-        let (h, i, m, t) = (h.clone(), input.clone(), master.clone(), stop_tx.clone());
-        thread::spawn(move || serve_client(h, s, i, m, t));
+        let (h, i, m, t, r) = (h.clone(), inp.clone(), master.clone(), stop_tx.clone(), restart_tx.clone());
+        thread::spawn(move || serve_client(h, s, i, m, t, r));
     });
     let mut lonely = 0;
     loop {
-        if stop_rx.recv_timeout(Duration::from_secs(1)).is_ok() { break }
+        if stop_rx.recv_timeout(Duration::from_millis(400)).is_ok() { break }
+        if restart_rx.try_recv().is_ok() && program.is_none() {
+            let pid = { let mut h = hub.lock().unwrap(); h.launch_no += 1; h.idle_at = None; h.pid };
+            // Ask politely first, so Claude can save its transcript.
+            if let Some(pid) = pid { let _ = std::process::Command::new("kill").args(["-TERM", &pid.to_string()]).status(); }
+            for _ in 0..20 { if pid.is_some_and(|p| !Path::new(&format!("/proc/{p}")).exists()) { break } thread::sleep(Duration::from_millis(100)); }
+            let _ = killer.kill();
+            let args = continue_args(&claude_args);
+            match claude(&args).and_then(|c| launch(&hub, slave.as_ref(), c)) {
+                Ok(k) => { killer = k; let mut h = hub.lock().unwrap(); let info = h.info(); h.cast(info);
+                    h.event(Ev { kind: "Restarted".into(), text: Some("Claude restarted with --continue".into()), ..Ev::default() }); }
+                Err(e) => { let mut h = hub.lock().unwrap(); h.exited = Some(None); h.cast(ToClient::Exit(None)); h.event(Ev { kind: "StopFailure".into(), text: Some(brief(&format!("restart failed: {e}"), 200)), ..Ev::default() }); }
+            }
+        }
+        // A queued prompt goes in once the main session has been idle for a moment after a finished turn.
+        let next = {
+            let mut h = hub.lock().unwrap();
+            match h.idle_at {
+                Some(t) if now_ms().saturating_sub(t) > 1500 && !h.queue.is_empty() && h.exited.is_none() => {
+                    h.idle_at = None;
+                    let p = h.queue.remove(0);
+                    h.event(Ev { kind: "QueueSent".into(), text: Some(brief(&p, 300)), ..Ev::default() });
+                    Some((p, h.vt.screen().bracketed_paste()))
+                }
+                _ => None,
+            }
+        };
+        if let Some((p, paste)) = next {
+            let body = if paste { format!("\x1b[200~{}\x1b[201~", p.replace("\x1b", "")) } else { p.replace(['\n', '\r'], " ") };
+            { let mut w = i.lock().unwrap(); let _ = w.write_all(body.as_bytes()).and_then(|_| w.flush()); }
+            thread::sleep(Duration::from_millis(200));
+            let mut w = i.lock().unwrap(); let _ = w.write_all(b"\r").and_then(|_| w.flush());
+        }
         let mut h = hub.lock().unwrap();
         if h.exited.is_some() {
             h.cast(ToClient::Live); // finds windows that have closed
             lonely = if h.clients.is_empty() { lonely + 1 } else { 0 };
-            if lonely > 3 { break }
+            if lonely > 9 { break }
         }
     }
     let _ = killer.kill();
     let _ = fs::remove_file(&sock);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn restart_continues() {
+        let v = |a: &[&str]| continue_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(v(&["--resume", "abc", "--model", "opus"]), ["--model", "opus", "--continue"]);
+        assert_eq!(v(&["-c"]), ["--continue"]);
+        assert_eq!(v(&["--resume=x", "--verbose"]), ["--verbose", "--continue"]);
+    }
+    #[test]
+    fn overrides_become_settings() {
+        let s = override_settings(&json!({ "skills": ["a"], "mcp": ["db"], "plugins": [] }));
+        assert_eq!(s["skillOverrides"], json!({ "a": "off" }));
+        assert_eq!(s["deniedMcpServers"], json!([{ "serverName": "db" }]));
+        assert_eq!(s["disabledMcpjsonServers"], json!(["db"]));
+        assert!(!s.contains_key("enabledPlugins"));
+        assert!(override_settings(&Value::Null).is_empty());
+    }
 }

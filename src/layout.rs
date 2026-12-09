@@ -4,13 +4,15 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum Kind { Claude, Network, Git, Workspace, Inspector, Timeline, Tasks, Brain, Extensions, Diff }
+pub enum Kind { Claude, Network, Git, Workspace, Inspector, Timeline, Tasks, Brain, Extensions, Diff, Processes, Tray }
 
 impl Kind {
-    pub const ALL: [Kind; 10] = [Kind::Claude, Kind::Network, Kind::Git, Kind::Workspace, Kind::Inspector, Kind::Timeline, Kind::Tasks, Kind::Brain, Kind::Extensions, Kind::Diff];
+    pub const ALL: [Kind; 12] = [Kind::Claude, Kind::Network, Kind::Git, Kind::Workspace, Kind::Inspector, Kind::Timeline, Kind::Tasks, Kind::Brain, Kind::Extensions, Kind::Diff, Kind::Processes, Kind::Tray];
+    /// Keys that add each panel, in the order of `ALL`.
+    pub const KEYS: &str = "0123456789ab";
     pub fn title(self) -> &'static str {
         match self { Kind::Claude => "Claude Code", Kind::Network => "Agents", Kind::Git => "Git", Kind::Workspace => "Workspace", Kind::Inspector => "Inspector",
-            Kind::Timeline => "Timeline", Kind::Tasks => "Tasks", Kind::Brain => "Project Brain", Kind::Extensions => "Extensions", Kind::Diff => "Diff" }
+            Kind::Timeline => "Timeline", Kind::Tasks => "Tasks", Kind::Brain => "Project Brain", Kind::Extensions => "Extensions", Kind::Diff => "Diff", Kind::Processes => "Processes", Kind::Tray => "Tray" }
     }
     pub fn parse(s: &str) -> Option<Kind> { serde_json::from_value(s.to_lowercase().into()).ok() }
 }
@@ -101,13 +103,13 @@ pub fn preset(name: &str) -> Option<Node> {
     use Kind::*;
     let p = |w: f32, k: Kind| (w, Panel(k));
     Some(match name {
-        "development" => Row(vec![(0.29, Col(vec![p(0.52, Network), p(0.48, Git)])), p(0.47, Claude), (0.24, Col(vec![p(0.4, Workspace), (0.60, Tabs(vec![Inspector, Tasks, Timeline, Extensions], 0))]))]),
+        "development" => Row(vec![(0.29, Col(vec![p(0.52, Network), p(0.48, Git)])), p(0.47, Claude), (0.24, Col(vec![p(0.4, Workspace), (0.60, Tabs(vec![Inspector, Tasks, Timeline, Extensions, Tray], 0))]))]),
         "agents" => Row(vec![p(0.64, Network), (0.36, Col(vec![p(0.5, Inspector), p(0.5, Claude)]))]),
         "git" => Row(vec![p(0.42, Git), p(0.58, Diff)]),
         "brain" => Row(vec![p(0.62, Brain), (0.38, Col(vec![p(0.62, Claude), p(0.38, Inspector)]))]),
         "focus" => Panel(Claude),
         "ambient" => Row(vec![(0.5, Col(vec![p(0.6, Network), p(0.4, Git)])), p(0.5, Brain)]),
-        "overnight" => Row(vec![p(0.4, Timeline), (0.6, Col(vec![p(0.5, Git), (0.5, Row(vec![p(0.5, Tasks), p(0.5, Inspector)]))]))]),
+        "overnight" => Row(vec![(0.4, Col(vec![p(0.62, Timeline), p(0.38, Processes)])), (0.6, Col(vec![p(0.5, Git), (0.5, Row(vec![p(0.5, Tasks), p(0.5, Inspector)]))]))]),
         _ => return None,
     })
 }
