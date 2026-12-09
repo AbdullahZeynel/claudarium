@@ -33,16 +33,18 @@ pub fn draw(who: Who, p: &Pose) -> Grid {
     let ink = [38, 28, 24];
     if who == Who::Ferris {
         let (c, dark) = ([222, 84, 44], [168, 54, 28]);
-        let y = 8 + p.low as i32;
-        for i in 0..5 { g.rect(6 + i * 3, y - 1 - (i % 2), 1, 2, c) }          // shell spikes
-        g.rect(6, y, 13, 1, c); g.rect(4, y + 1, 17, 4, c); g.rect(6, y + 5, 13, 1, dark);
-        for (x, dy, s) in [(1, p.arms.0 as i32, 1), (20, p.arms.1 as i32, -1)] { // claws
-            let cy = y - 1 + dy;
-            g.rect(x, cy, 3, 3, c); g.rect(x + 1, cy, 1, 1, dark); g.rect(if s > 0 { x + 2 } else { x }, cy + 3, 1, 2, dark);
+        let y = 7 + p.low as i32;
+        for i in 0..5 { g.rect(6 + i * 3, y - 1 - (i % 2), 1, 2, c) } // shell spikes
+        g.rect(6, y, 13, 1, c); g.rect(5, y + 1, 15, 1, c); g.rect(4, y + 2, 17, 4, c); g.rect(5, y + 6, 15, 1, c); g.rect(6, y + 7, 13, 1, dark);
+        for (x, dy, notch) in [(0, p.arms.0 as i32, 2), (20, p.arms.1 as i32, 1)] { // claws: open pincers on short arms
+            let cy = y - 3 + dy;
+            g.rect(x, cy, 4, 4, c);
+            for k in 0..2 { if cy + k >= 0 { let i = (cy + k) as usize * W + (x + notch - (k * (notch * 2 - 3))) as usize; g.px[i] = None } }
+            g.rect(if x == 0 { 2 } else { 21 }, cy + 4, 1, (y + 3 - cy - 4).max(1), dark);
         }
-        for (i, x) in [5, 8, 15, 18].iter().enumerate() { let (dx, up) = p.legs[i]; let t = y + 6; g.rect(x + dx as i32, t, 1, (17 - t - up as i32).max(1), dark) }
-        for x in [9, 14] { let x = x + p.look as i32; match p.eyes { Eyes::Open => { g.rect(x, y + 1, 2, 3, ink); g.rect(x + 1, y + 1, 1, 1, CREAM) } _ => g.rect(x, y + 2, 2, 1, ink) } }
-        if p.eyes == Eyes::Happy { g.rect(11, y + 4, 3, 1, ink) }
+        for (i, x) in [6, 9, 15, 18].iter().enumerate() { let (dx, up) = p.legs[i]; let t = y + 8; g.rect(x + dx as i32, t, 1, (17 - t - up as i32).max(0), dark) }
+        for x in [8, 14] { let x = x + p.look as i32; match p.eyes { Eyes::Open => { g.rect(x, y + 2, 3, 3, ink); g.rect(x + 1, y + 2, 1, 1, CREAM) } Eyes::Shut => g.rect(x, y + 4, 3, 1, ink), Eyes::Happy => { g.rect(x, y + 3, 3, 1, ink); g.rect(x, y + 4, 1, 1, ink); g.rect(x + 2, y + 4, 1, 1, ink) } } }
+        g.rect(11, y + 6, 3, 1, ink);
     } else {
         let (w, h, c): (i32, i32, Rgb) = match who { Who::Opus => (14, 9, [201, 100, 66]), Who::Fable => (14, 9, [190, 112, 104]), Who::Sonnet => (12, 8, [217, 119, 87]),
             Who::Haiku => (8, 6, [232, 152, 116]), _ => (12, 8, [146, 134, 120]) };

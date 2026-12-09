@@ -20,13 +20,15 @@ pub const LANES: [Rgb; 6] = [CLAY, SKY, SAGE, GOLD, PLUM, SAND];
 pub fn cell(c: Rgb) -> Cell { Cell::Rgb(c[0], c[1], c[2]) }
 pub fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb { std::array::from_fn(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t) as u8) }
 
-pub struct Canvas { pub pm: Pixmap, t: Transform, pub w: f32, pub h: f32 }
+pub struct Canvas { pub pm: Pixmap, t: Transform }
+/// Pre-drawn halos by size and colour; redrawing them every frame was the main CPU cost.
+pub type Halos = std::collections::HashMap<(u32, u32, Rgb), Pixmap>;
 
 impl Canvas {
     pub fn new(area: Rect, cw: f32, ch: f32, kitty: bool) -> Option<Canvas> {
         let (w, h) = (area.width as f32 * cw, area.height as f32 * ch);
         let (pw, ph) = if kitty { (w as u32, h as u32) } else { (area.width as u32, area.height as u32 * 2) };
-        Some(Canvas { pm: Pixmap::new(pw, ph)?, t: Transform::from_scale(pw as f32 / w, ph as f32 / h), w, h })
+        Some(Canvas { pm: Pixmap::new(pw, ph)?, t: Transform::from_scale(pw as f32 / w, ph as f32 / h) })
     }
     fn paint(c: Rgb, a: f32) -> Paint<'static> {
         let mut p = Paint::default();
@@ -63,8 +65,17 @@ impl Canvas {
         self.pm.stroke_path(&p, &Self::paint(edge.0, edge.1), &Stroke { width: 1.6, ..Stroke::default() }, self.t, None);
     }
     /// Soft light around a card: many thin outlines, so there is no visible banding or hard circle.
-    pub fn halo(&mut self, x: f32, y: f32, w: f32, h: f32, c: Rgb, a: f32) {
-        for i in 1..15 { let d = i as f32 * 1.5; let f = 1.0 - i as f32 / 15.0; self.card(x - d, y - d, w + 2.0 * d, h + 2.0 * d, 9.0 + d, (c, 0.0), (c, 0.20 * a * f * f)) }
+    pub fn halo(&mut self, cache: &mut Halos, x: f32, y: f32, w: f32, h: f32, c: Rgb, a: f32) {
+        const M: f32 = 24.0;
+        let key = (w as u32, h as u32, c);
+        if !cache.contains_key(&key) {
+            let Some(pm) = Pixmap::new((w + 2.0 * M) as u32, (h + 2.0 * M) as u32) else { return };
+            let mut cv = Canvas { pm, t: Transform::identity() };
+            for i in 1..15 { let d = i as f32 * 1.5; let f = 1.0 - i as f32 / 15.0; cv.card(M - d, M - d, w + 2.0 * d, h + 2.0 * d, 9.0 + d, (c, 0.0), (c, 0.20 * f * f)) }
+            if cache.len() > 64 { cache.clear() }
+            cache.insert(key, cv.pm);
+        }
+        if let Some(pm) = cache.get(&key) { self.pm.draw_pixmap(0, 0, pm.as_ref(), &PixmapPaint { opacity: a.clamp(0.0, 1.0), ..Default::default() }, self.t.pre_translate(x - M, y - M), None) }
     }
     pub fn sprite(&mut self, g: &crate::mascot::Grid, x: f32, y: f32, s: f32, a: f32) {
         for (i, c) in g.px.iter().enumerate() { if let Some(c) = c {
@@ -95,7 +106,8 @@ pub fn at(p: [(f32, f32); 4], t: f32) -> (f32, f32) {
 
 /// Send a pixmap to kitty through a temp file it deletes itself (the documented `t=t` transport).
 pub fn transmit(out: &mut Vec<u8>, pm: &Pixmap, id: u32, n: u64, action: &str) {
-    let raw: Vec<u8> = pm.pixels().iter().flat_map(|p| { let c = p.demultiply(); [c.red(), c.green(), c.blue(), c.alpha()] }).collect();
+    let mut raw = pm.data().to_vec();
+    for p in raw.chunks_exact_mut(4) { let a = p[3] as u32; if a != 0 && a != 255 { for c in &mut p[..3] { *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8 } } }
     let path = format!("/dev/shm/tty-graphics-protocol-claudarium-{}-{n}", std::process::id());
     let ok = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).and_then(|mut f| f.write_all(&raw));
     if ok.is_ok() { let _ = write!(out, "\x1b_Ga={action},q=2,f=32,t=t,s={},v={},i={id};{}\x1b\\", pm.width(), pm.height(), B64.encode(&path)); }

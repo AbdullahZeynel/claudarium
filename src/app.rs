@@ -15,7 +15,7 @@ fn st_color(s: St) -> Rgb { match s { St::Running => CLAY, St::Waiting => GOLD, 
 fn cut(s: &str, n: usize) -> String { if s.chars().count() <= n { s.into() } else { s.chars().take(n.saturating_sub(1)).chain(['…']).collect() } }
 fn ago(s: i64) -> String { match s { s if s < 60 => "now".into(), s if s < 3600 => format!("{}m", s / 60), s if s < 86400 => format!("{}h", s / 3600), s => format!("{}d", s / 86400) } }
 fn span(ms: u64) -> String { let s = ms / 1000; if s < 60 { format!("{s}s") } else if s < 3600 { format!("{}m{:02}s", s / 60, s % 60) } else { format!("{}h{:02}m", s / 3600, s / 60 % 60) } }
-fn model_name(m: Option<&str>) -> String { m.map_or("model not reported".into(), |m| m.trim_start_matches("claude-").to_owned()) }
+fn model_name(m: Option<&str>) -> String { m.map_or("no model yet".into(), |m| m.trim_start_matches("claude-").to_owned()) }
 fn ease(t: f32) -> f32 { let t = t.clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) }
 
 #[derive(PartialEq)]
@@ -30,7 +30,7 @@ pub struct App {
     areas: Vec<(Kind, Rect)>, handles: Vec<Handle>, drag: Option<Handle>, nodes: Vec<(Rect, usize)>,
     pulses: Vec<Pulse>, seen: HashMap<String, f32>, touched: HashMap<String, (f32, bool)>,
     pets: Vec<Pet>, show_pets: bool, calm: bool, kitty: bool, cw: f32, ch: f32, now: f32,
-    sprites: HashMap<(Who, Pose), u32>, placed: Vec<Option<u32>>, images: Vec<u32>, n: u64, note: (String, f32), detached: bool, quit: bool,
+    sprites: HashMap<(Who, Pose), u32>, placed: Vec<Option<u32>>, images: Vec<u32>, frames: HashMap<u32, (Rect, Vec<u8>)>, halos: Halos, n: u64, note: (String, f32), detached: bool, quit: bool,
 }
 
 fn config() -> Result<PathBuf> { Ok(server::state_dir()?.join("layout.json")) }
@@ -138,6 +138,7 @@ impl App {
             }
             Event::Mouse(m) => self.mouse(m),
             Event::FocusGained => self.fit_claude(),
+            Event::Resize(..) => { self.frames.clear(); self.placed.fill(None) } // the resize clears the screen, images included
             _ => {}
         }
     }
@@ -277,7 +278,7 @@ impl App {
             let c = st_color(a.st);
             let grow = ease((self.now - self.seen.get(&a.id).copied().unwrap_or(-9.0)) / 0.8);
             let breath = if self.calm { 0.5 } else { 0.5 + 0.5 * (self.now * 1.57 + *i as f32).sin() };
-            if matches!(a.st, St::Running | St::Waiting) { cv.halo(x, y, w, h, c, (0.35 + 0.65 * breath) * grow) }
+            if matches!(a.st, St::Running | St::Waiting) { cv.halo(&mut self.halos, x, y, w, h, c, (0.35 + 0.65 * breath) * grow) }
             let on = self.sel(Kind::Network) == *i;
             cv.card(x + 1.0, y + 1.0, w - 2.0, h - 2.0, 9.0, (mix([38, 34, 30], c, if a.st == St::Running { 0.14 } else { 0.05 }), grow), (if on { CREAM } else { mix(LINE, c, 0.75) }, grow));
             let t = self.now + *i as f32 * 1.3;
@@ -382,15 +383,17 @@ impl App {
                 Kind::Network | Kind::Git => if let Some(mut cv) = Canvas::new(inner, self.cw, self.ch, self.kitty) {
                     if k == Kind::Git { self.graph(inner, buf, &mut cv) } else { let st = replay.as_ref().map_or_else(|| self.state.clone(), |r| r.1.clone()); self.network(inner, buf, &mut cv, &st) }
                     if !self.kitty { cv.to_cells(inner, buf) } else if !overlay {
-                        let id = 100 + k as u32; self.n += 1;
+                        let id = 100 + k as u32; used.push(id);
+                        if self.frames.get(&id).is_some_and(|f| f.0 == inner && f.1 == cv.pm.data()) { continue }
+                        self.n += 1;
                         let _ = write!(gfx, "\x1b[{};{}H", inner.y + 1, inner.x + 1);
-                        transmit(gfx, &cv.pm, id, self.n, "T,C=1,z=-1,p=1"); used.push(id);
+                        transmit(gfx, &cv.pm, id, self.n, "T,C=1,z=-2,p=1"); self.frames.insert(id, (inner, cv.pm.take()));
                     }
                 },
                 _ => { let t = Rect::new(inner.x + 1, inner.y, inner.width.saturating_sub(2), inner.height); Paragraph::new(self.lines(k, t)).wrap(Wrap { trim: false }).render(t, buf) }
             }
         }
-        for id in self.images.drain(..) { if !used.contains(&id) { let _ = write!(gfx, "\x1b_Ga=d,d=I,q=2,i={id}\x1b\\"); } }
+        for id in self.images.drain(..) { if !used.contains(&id) { self.frames.remove(&id); let _ = write!(gfx, "\x1b_Ga=d,d=I,q=2,i={id}\x1b\\"); } }
         self.images = used;
         self.footer(buf, size);
         if overlay { self.menu(buf, size) }
@@ -432,7 +435,7 @@ impl App {
             let (l, t) = ((x - half).max(0.0), (y - mascot::H as f32 * mascot::SCALE + 2.0).max(0.0));
             let (cx, cy) = ((l / self.cw) as u32, (t / self.ch) as u32);
             if let Some(o) = old.filter(|o| *o != id) { let _ = write!(gfx, "\x1b_Ga=d,d=i,q=2,i={o},p={}\x1b\\", i + 1); }
-            let _ = write!(gfx, "\x1b[{};{}H\x1b_Ga=p,q=2,i={id},p={},C=1,z=5,X={},Y={}\x1b\\", cy + 1, cx + 1, i + 1, (l - cx as f32 * self.cw) as u32, (t - cy as f32 * self.ch) as u32);
+            let _ = write!(gfx, "\x1b[{};{}H\x1b_Ga=p,q=2,i={id},p={},C=1,z=-1,X={},Y={}\x1b\\", cy + 1, cx + 1, i + 1, (l - cx as f32 * self.cw) as u32, (t - cy as f32 * self.ch) as u32);
             self.placed[i] = Some(id);
         }
     }
@@ -462,7 +465,7 @@ pub fn run(cwd: PathBuf, sock: &Path, panel: Option<Kind>, start: Option<Node>) 
     let pets = vec![Pet::new(Who::Sonnet, 300.0, 77), Pet::new(Who::Ferris, 1150.0, 4242)];
     let mut app = App { sock: conn, demo: false, vt: vt100::Parser::new(server::nz(30), server::nz(100), 0), live: false, exited: None, state: State::default(), repo: Repo::default(), known: HashSet::new(), born: HashMap::new(),
         diff: Default::default(), layout, max: None, focus: panel.unwrap_or(Kind::Claude), mode: Mode::Normal, sel: HashMap::new(), areas: vec![], handles: vec![], drag: None, nodes: vec![], pulses: vec![], seen: HashMap::new(),
-        touched: HashMap::new(), placed: vec![None; pets.len()], pets, show_pets: true, calm: std::env::var_os("CLAUDARIUM_REDUCED_MOTION").is_some(), kitty, cw: 10.0, ch: 20.0, now: 0.0, sprites: HashMap::new(), images: vec![], n: 0,
+        touched: HashMap::new(), placed: vec![None; pets.len()], pets, show_pets: true, calm: std::env::var_os("CLAUDARIUM_REDUCED_MOTION").is_some(), kitty, cw: 10.0, ch: 20.0, now: 0.0, sprites: HashMap::new(), images: vec![], frames: HashMap::new(), halos: HashMap::new(), n: 0,
         note: Default::default(), detached: panel.is_some(), quit: false, cwd: cwd.clone() };
     sweep();
     let repo = git::watch(cwd);
